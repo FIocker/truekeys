@@ -1,0 +1,34 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pillow==11.3.0
+      - name: Tests
+        run: cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime
+      - name: Runtime
+        run: cargo build --release
+      - name: Icon library
+        run: python3 tools/build_icon_library.py
+      - name: Package
+        run: |
+          mkdir -p dist/truekeys/patcher
+          cp target/x86_64-pc-windows-msvc/release/truekeys_runtime.dll out/input_icons_truekeys.gfx config/truekeys.ini dist/truekeys/
+          cp patcher/truekeys_patch.py dist/truekeys/patcher/
+          cp README.md LICENSE THIRD-PARTY.md dist/truekeys/
+          cp assets/kenney/License.txt dist/truekeys/Kenney-License.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truekeys
+          path: dist/truekeys

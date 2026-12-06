@@ -1,0 +1,775 @@
+//! `truekeys.ini`: which keys drive which game actions, per player state.
+//!
+//! ```text
+//! [options]
+//! aim_key = Mouse2          # while held, the [aim] section is looked at first
+//! tap_ms = 120              # how long a `tap:` target stays on
+//! wheel_ms = 120            # how long one mouse-wheel notch holds its key
+//! wheel_gap_ms = 130        # key up between two notches (at most 2 notches wait)
+//! kind.9 = boat             # vehicle kind byte -> section
+//!
+//! [groups]                  # names for lists of targets
+//! @LS_UP = MOVE_UD*-1 MOVE_UP_ONLY
+//!
+//! [foot]                    # parent: [common]
+//! W = @LS_UP                # key = targets
+//! Space = JUMP DIVE_ASCEND
+//! H = tap:OPEN_WHEEL_MENU   # on for tap_ms from the press, however long the key is held
+//! LShift =                  # empty: the key does nothing here (parents are not asked)
+//!
+//! [car : vehicle]           # parent named after the colon; `: -` for none
+//! ```
+//!
+//! Targets: `ACTION` (the game's `INPUT_` name without the prefix; value 1), `ACTION*v` (value v,
+//! e.g. `MOVE_UD*-1`), `@GROUP`, `pad:BUTTON` (the old way: presses a pad input; `A B X Y LB RB
+//! LS RS UP DOWN LEFT RIGHT MENU VIEW LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT`), any of them after
+//! `tap:`. Values of one action from several keys add up (W and S cancel out).
+//!
+//! Lookup for a key: the [aim] section first while the aim key is held on foot, then the state's section
+//! and its parents. The first section that names the key decides. A state without a section of
+//! its own uses `vehicle` (any vehicle state) or `common`.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// Mouse wheel notches, after the virtual keys.
+pub const WHEEL_UP: u16 = 0x100;
+pub const WHEEL_DOWN: u16 = 0x101;
+
+/// Pad inputs for `pad:` targets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pad {
+    /// The game's pad-writer button index (2..=15).
+    Button(u32),
+    LeftTrigger,
+    RightTrigger,
+    /// Left stick direction, game axes (up = y -1).
+    LeftStick(f32, f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum What {
+    /// Action name (no `INPUT_`), its index in the game's table once resolved, value.
+    Action(String, Option<usize>, f32),
+    Pad(Pad),
+    /// A key pressed in the game's own input queue (an alias for a [native] key).
+    Key(u16),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub what: What,
+    pub tap: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Section {
+    pub name: String,
+    pub parent: Option<String>,
+    pub binds: Vec<(u16, Vec<Target>)>,
+}
+
+/// How the mouse turns the camera (`[mouse]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraMode {
+    /// The mouse added into the cameras' own look input, inside their update (camera.rs).
+    Native,
+    /// The game's own camera heading / pitch requests (camera.rs).
+    Direct,
+    /// The look actions (`LOOK_LR` / `LOOK_UD`), as a stick would set them.
+    Look,
+    /// The mod leaves the mouse alone.
+    Off,
+}
+
+impl CameraMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            CameraMode::Native => "native",
+            CameraMode::Direct => "direct",
+            CameraMode::Look => "look",
+            CameraMode::Off => "off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mouse {
+    pub camera: CameraMode,
+    pub sensitivity: f32,
+    pub aim_sensitivity: f32,
+    pub vehicle_sensitivity: f32,
+    pub invert_y: bool,
+    /// Zoomed aim (scopes) turns slower, by the field of view.
+    pub zoom_scale: bool,
+    /// How far the mouse moves the weapon-wheel pointer.
+    pub wheel_sensitivity: f32,
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Mouse {
+            camera: CameraMode::Native,
+            sensitivity: 1.0,
+            aim_sensitivity: 0.7,
+            vehicle_sensitivity: 1.0,
+            invert_y: false,
+            zoom_scale: true,
+            wheel_sensitivity: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub sections: Vec<Section>,
+    pub aim_key: Option<u16>,
+    pub tap_ms: u64,
+    pub wheel_ms: u64,
+    pub wheel_gap_ms: u64,
+    /// Actions the mod also writes into the game's own rows (write-side test).
+    pub write_actions: Vec<String>,
+    /// Action whose whole object is dumped 80 ms into every key press (SNAP lines).
+    pub snap_action: Option<String>,
+    /// Diagnostics: log the game code that reads this action (callers.rs).
+    pub caller_action: Option<String>,
+    /// Action whose counters/flags/value get hardware write watchpoints (WATCH lines).
+    pub watch_action: Option<String>,
+    /// Action whose bindings are searched for once (SCAN lines).
+    pub scan_action: Option<String>,
+    /// Rebinds: (action, source u32 for the binding at action+0x28).
+    pub rebind: Vec<(String, u32)>,
+    /// Action whose pointers are searched for in all memory (MEMSCAN lines).
+    pub memscan_action: Option<String>,
+    /// (action, other action): the action's first live source entry copied from the other's.
+    pub rebind_copy: Vec<(String, String)>,
+    /// Actions pressed through the game's own input entry (0x1441CBF80) instead of injected.
+    pub native_actions: Vec<String>,
+    /// Native keyboard bindings: (action, key code). The game's own keyboard device is attached
+    /// to the player's controls and the key is put into the action's live source list.
+    pub keybind: Vec<(String, u16)>,
+    /// Vehicle kind byte -> section name.
+    pub kinds: Vec<(u8, String)>,
+    pub mouse: Mouse,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+    }
+}
+
+/// The ini name of a pad input.
+pub fn pad_name(p: Pad) -> &'static str {
+    PAD.iter().find(|(_, q)| *q == p).map_or("?", |(n, _)| n)
+}
+
+const PAD: &[(&str, Pad)] = &[
+    ("LB", Pad::Button(0x2)),
+    ("RB", Pad::Button(0x3)),
+    ("Y", Pad::Button(0x4)),
+    ("B", Pad::Button(0x5)),
+    ("A", Pad::Button(0x6)),
+    ("X", Pad::Button(0x7)),
+    ("VIEW", Pad::Button(0x8)),
+    ("LS", Pad::Button(0x9)),
+    ("RS", Pad::Button(0xA)),
+    ("MENU", Pad::Button(0xB)),
+    ("UP", Pad::Button(0xC)),
+    ("RIGHT", Pad::Button(0xD)),
+    ("DOWN", Pad::Button(0xE)),
+    ("LEFT", Pad::Button(0xF)),
+    ("LT", Pad::LeftTrigger),
+    ("RT", Pad::RightTrigger),
+    ("LS_UP", Pad::LeftStick(0.0, -1.0)),
+    ("LS_DOWN", Pad::LeftStick(0.0, 1.0)),
+    ("LS_LEFT", Pad::LeftStick(-1.0, 0.0)),
+    ("LS_RIGHT", Pad::LeftStick(1.0, 0.0)),
+];
+
+/// Key names (case does not matter) besides single letters/digits and F1-F24.
+const KEYS: &[(&str, u16)] = &[
+    ("Mouse1", 0x01),
+    ("Mouse2", 0x02),
+    ("Mouse3", 0x04),
+    ("Mouse4", 0x05),
+    ("Mouse5", 0x06),
+    ("WheelUp", WHEEL_UP),
+    ("WheelDown", WHEEL_DOWN),
+    ("Backspace", 0x08),
+    ("Tab", 0x09),
+    ("Enter", 0x0D),
+    ("Pause", 0x13),
+    ("CapsLock", 0x14),
+    ("Esc", 0x1B),
+    ("Escape", 0x1B),
+    ("Space", 0x20),
+    ("PageUp", 0x21),
+    ("PageDown", 0x22),
+    ("End", 0x23),
+    ("Home", 0x24),
+    ("Left", 0x25),
+    ("Up", 0x26),
+    ("Right", 0x27),
+    ("Down", 0x28),
+    ("Insert", 0x2D),
+    ("Delete", 0x2E),
+    ("Num0", 0x60),
+    ("Num1", 0x61),
+    ("Num2", 0x62),
+    ("Num3", 0x63),
+    ("Num4", 0x64),
+    ("Num5", 0x65),
+    ("Num6", 0x66),
+    ("Num7", 0x67),
+    ("Num8", 0x68),
+    ("Num9", 0x69),
+    ("NumMul", 0x6A),
+    ("NumAdd", 0x6B),
+    ("NumSub", 0x6D),
+    ("NumDecimal", 0x6E),
+    ("NumDiv", 0x6F),
+    ("LShift", 0xA0),
+    ("RShift", 0xA1),
+    ("LCtrl", 0xA2),
+    ("RCtrl", 0xA3),
+    ("LAlt", 0xA4),
+    ("RAlt", 0xA5),
+    ("Semicolon", 0xBA),
+    ("Equals", 0xBB),
+    ("Comma", 0xBC),
+    ("Minus", 0xBD),
+    ("Period", 0xBE),
+    ("Slash", 0xBF),
+    ("Grave", 0xC0),
+    ("LBracket", 0xDB),
+    ("Backslash", 0xDC),
+    ("RBracket", 0xDD),
+    ("Quote", 0xDE),
+];
+
+pub fn key_code(name: &str) -> Option<u16> {
+    let name = name.trim();
+    let b = name.as_bytes();
+    if b.len() == 1 && b[0].is_ascii_alphanumeric() {
+        return Some(u16::from(b[0].to_ascii_uppercase()));
+    }
+    if let Some(n) = name.strip_prefix(['F', 'f']).and_then(|n| n.parse::<u16>().ok()) {
+        if (1..=24).contains(&n) {
+            return Some(0x6F + n);
+        }
+    }
+    KEYS.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|&(_, c)| c)
+}
+
+pub fn key_name(code: u16) -> String {
+    match code {
+        0x30..=0x39 | 0x41..=0x5A => String::from(char::from(code as u8)),
+        0x70..=0x87 => alloc::format!("F{}", code - 0x6F),
+        _ => KEYS.iter().find(|&&(_, c)| c == code).map_or_else(|| alloc::format!("vk{code:#x}"), |&(n, _)| String::from(n)),
+    }
+}
+
+/// Mouse buttons (read from the OS, not the game's keyboard table).
+pub fn is_mouse_button(code: u16) -> bool {
+    matches!(code, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
+}
+
+fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Target>) -> Result<(), String> {
+    let (tap, word) = match word.strip_prefix("tap:") {
+        Some(w) => (true, w),
+        None => (false, word),
+    };
+    if let Some(g) = word.strip_prefix('@') {
+        let list = groups
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(g))
+            .ok_or_else(|| alloc::format!("unknown group @{g}"))?;
+        for t in &list.1 {
+            out.push(Target { what: t.what.clone(), tap: tap || t.tap });
+        }
+        return Ok(());
+    }
+    if let Some(kname) = word.strip_prefix("key:") {
+        let code = key_code(kname).ok_or_else(|| alloc::format!("unknown key {kname}"))?;
+        out.push(Target { what: What::Key(code), tap });
+        return Ok(());
+    }
+    if let Some(p) = word.strip_prefix("pad:") {
+        let pad = PAD
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(p))
+            .ok_or_else(|| alloc::format!("unknown pad input {p}"))?;
+        out.push(Target { what: What::Pad(pad.1), tap });
+        return Ok(());
+    }
+    let (name, value) = match word.split_once('*') {
+        Some((n, v)) => (n, v.parse::<f32>().map_err(|_| alloc::format!("bad value in {word}"))?),
+        None => (word, 1.0),
+    };
+    let name = name.strip_prefix("INPUT_").unwrap_or(name);
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err(alloc::format!("bad action name {word}"));
+    }
+    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap });
+    Ok(())
+}
+
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty())
+}
+
+fn strip_comment(line: &str) -> &str {
+    match line.find('#') {
+        Some(i) => &line[..i],
+        None => line,
+    }
+}
+
+impl Config {
+    /// The configuration in `text`, and one note per line not understood ("line N: why"). Lines
+    /// not understood are left out; everything else still applies.
+    pub fn parse(text: &str) -> (Config, Vec<String>) {
+        let mut cfg = Config::default();
+        let mut notes = Vec::new();
+        // Groups first, so a binding can use a group defined further down.
+        let mut groups: Vec<(String, Vec<Target>)> = Vec::new();
+        let mut section = String::new();
+        for (n, raw) in text.lines().enumerate() {
+            let line = strip_comment(raw).trim();
+            if let Some(h) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = String::from(h.split(':').next().unwrap_or("").trim());
+                continue;
+            }
+            if section != "groups" || line.is_empty() {
+                continue;
+            }
+            let Some((name, rest)) = line.split_once('=') else {
+                notes.push(alloc::format!("line {}: expected @name = targets", n + 1));
+                continue;
+            };
+            let name = name.trim().trim_start_matches('@');
+            let mut list = Vec::new();
+            for w in words(rest) {
+                if let Err(e) = parse_target(w, &groups, &mut list) {
+                    notes.push(alloc::format!("line {}: {e}", n + 1));
+                }
+            }
+            groups.push((String::from(name), list));
+        }
+        let mut current: Option<usize> = None;
+        let mut in_other = false;
+        // Sections that name their parent (a missing implicit [common] is fine).
+        let mut explicit: Vec<String> = Vec::new();
+        for (n, raw) in text.lines().enumerate() {
+            let line = strip_comment(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(h) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                let (name, parent) = match h.split_once(':') {
+                    Some((a, b)) => (a.trim(), Some(b.trim())),
+                    None => (h.trim(), None),
+                };
+                in_other = name == "options" || name == "groups" || name == "mouse" || name == "native";
+                current = None;
+                if in_other {
+                    if name == "options" {
+                        current = None;
+                    }
+                    section = String::from(name);
+                    continue;
+                }
+                section = String::from(name);
+                if parent.is_some() {
+                    explicit.push(String::from(name));
+                }
+                let parent = match parent {
+                    Some("-") | Some("") => None,
+                    Some(p) => Some(String::from(p)),
+                    None if name == "common" => None,
+                    None => Some(String::from("common")),
+                };
+                if let Some(i) = cfg.sections.iter().position(|s| s.name == name) {
+                    cfg.sections[i].parent = parent;
+                    current = Some(i);
+                } else {
+                    cfg.sections.push(Section { name: String::from(name), parent, binds: Vec::new() });
+                    current = Some(cfg.sections.len() - 1);
+                }
+                continue;
+            }
+            let Some((lhs, rhs)) = line.split_once('=') else {
+                notes.push(alloc::format!("line {}: expected key = targets", n + 1));
+                continue;
+            };
+            let (lhs, rhs) = (lhs.trim(), rhs.trim());
+            if in_other {
+                let r = match section.as_str() {
+                    "options" => cfg.option(lhs, rhs),
+                    "mouse" => cfg.mouse_option(lhs, rhs),
+                    "native" => match key_code(lhs) {
+                        Some(code) => {
+                            for w in rhs.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+                                cfg.keybind.push((w.trim_start_matches("INPUT_").to_uppercase(), code));
+                            }
+                            Ok(())
+                        }
+                        None => Err(alloc::format!("unknown key {lhs}")),
+                    },
+                    _ => Ok(()),
+                };
+                if let Err(e) = r {
+                    notes.push(alloc::format!("line {}: {e}", n + 1));
+                }
+                continue;
+            }
+            let Some(sec) = current else {
+                notes.push(alloc::format!("line {}: binding outside a section", n + 1));
+                continue;
+            };
+            let Some(code) = key_code(lhs) else {
+                notes.push(alloc::format!("line {}: unknown key {lhs}", n + 1));
+                continue;
+            };
+            let mut targets = Vec::new();
+            for w in words(rhs) {
+                if let Err(e) = parse_target(w, &groups, &mut targets) {
+                    notes.push(alloc::format!("line {}: {e}", n + 1));
+                }
+            }
+            let binds = &mut cfg.sections[sec].binds;
+            match binds.iter_mut().find(|(c, _)| *c == code) {
+                Some(b) => b.1 = targets,
+                None => binds.push((code, targets)),
+            }
+        }
+        for s in &cfg.sections {
+            if let Some(p) = &s.parent {
+                if explicit.contains(&s.name) && !cfg.sections.iter().any(|o| &o.name == p) {
+                    notes.push(alloc::format!("[{}]: parent [{}] does not exist", s.name, p));
+                }
+            }
+        }
+        (cfg, notes)
+    }
+
+    fn option(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let ms = || value.parse::<u64>().map_err(|_| alloc::format!("{key}: expected milliseconds"));
+        match key {
+            "aim_key" if value.is_empty() => self.aim_key = None,
+            "aim_key" => self.aim_key = Some(key_code(value).ok_or_else(|| alloc::format!("unknown key {value}"))?),
+            "tap_ms" => self.tap_ms = ms()?,
+            "wheel_ms" => self.wheel_ms = ms()?,
+            "wheel_gap_ms" => self.wheel_gap_ms = ms()?,
+            "memscan_action" if value.is_empty() => self.memscan_action = None,
+            "memscan_action" => self.memscan_action = Some(value.trim_start_matches("INPUT_").to_uppercase()),
+            "keybind" => {
+                self.keybind.clear();
+                for w in value.split_whitespace() {
+                    let (a, kname) = w.split_once(':').ok_or_else(|| alloc::format!("keybind: expected ACTION:Key, got {w}"))?;
+                    let code = key_code(kname).ok_or_else(|| alloc::format!("keybind: unknown key {kname}"))?;
+                    self.keybind.push((a.trim_start_matches("INPUT_").to_uppercase(), code));
+                }
+            }
+            "native_actions" => {
+                self.native_actions = value
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.trim_start_matches("INPUT_").to_uppercase())
+                    .collect()
+            }
+            "rebind_copy" => {
+                self.rebind_copy.clear();
+                for w in value.split_whitespace() {
+                    let (a, b) = w.split_once('=').ok_or_else(|| alloc::format!("rebind_copy: expected ACTION=OTHER, got {w}"))?;
+                    self.rebind_copy.push((a.trim_start_matches("INPUT_").to_uppercase(), b.trim_start_matches("INPUT_").to_uppercase()));
+                }
+            }
+            "rebind" => {
+                self.rebind.clear();
+                for w in value.split_whitespace() {
+                    let (a, v) = w.split_once(':').ok_or_else(|| alloc::format!("rebind: expected ACTION:0xSOURCE, got {w}"))?;
+                    let v = u32::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| alloc::format!("rebind: bad source {v}"))?;
+                    self.rebind.push((a.trim_start_matches("INPUT_").to_uppercase(), v));
+                }
+            }
+            "scan_action" if value.is_empty() => self.scan_action = None,
+            "scan_action" => self.scan_action = Some(value.trim_start_matches("INPUT_").to_uppercase()),
+            "watch_action" if value.is_empty() => self.watch_action = None,
+            "watch_action" => self.watch_action = Some(value.trim_start_matches("INPUT_").to_uppercase()),
+            "caller_action" if value.is_empty() => self.caller_action = None,
+            "caller_action" => self.caller_action = Some(value.trim_start_matches("INPUT_").to_uppercase()),
+            "snap_action" if value.is_empty() => self.snap_action = None,
+            "snap_action" => self.snap_action = Some(value.trim_start_matches("INPUT_").to_uppercase()),
+            "write_actions" => {
+                self.write_actions = value
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.trim_start_matches("INPUT_").to_uppercase())
+                    .collect()
+            }
+            k if k.starts_with("kind.") => {
+                let kind = k[5..].parse::<u8>().map_err(|_| alloc::format!("{k}: expected kind.<0-255>"))?;
+                self.kinds.retain(|(n, _)| *n != kind);
+                self.kinds.push((kind, String::from(value)));
+            }
+            _ => return Err(alloc::format!("unknown option {key}")),
+        }
+        Ok(())
+    }
+
+    fn mouse_option(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let num = |lo: f32, hi: f32| {
+            value
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (lo..=hi).contains(v))
+                .ok_or_else(|| alloc::format!("{key}: expected a number {lo}-{hi}"))
+        };
+        let flag = || match value.to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => Ok(true),
+            "false" | "off" | "no" | "0" => Ok(false),
+            _ => Err(alloc::format!("{key}: expected true or false")),
+        };
+        let m = &mut self.mouse;
+        match key {
+            "camera" => {
+                m.camera = match value {
+                    "native" => CameraMode::Native,
+                    "direct" => CameraMode::Direct,
+                    "look" => CameraMode::Look,
+                    "off" => CameraMode::Off,
+                    _ => return Err(String::from("camera: expected native, direct, look or off")),
+                }
+            }
+            "sensitivity" => m.sensitivity = num(0.05, 10.0)?,
+            "aim_sensitivity" => m.aim_sensitivity = num(0.05, 10.0)?,
+            "vehicle_sensitivity" => m.vehicle_sensitivity = num(0.05, 10.0)?,
+            "wheel_sensitivity" => m.wheel_sensitivity = num(0.05, 10.0)?,
+            "invert_y" => m.invert_y = flag()?,
+            "zoom_scale" => m.zoom_scale = flag()?,
+            _ => return Err(alloc::format!("unknown mouse setting {key}")),
+        }
+        Ok(())
+    }
+
+    fn index(&self, name: &str) -> Option<usize> {
+        self.sections.iter().position(|s| s.name == name)
+    }
+
+    /// The section name for a vehicle kind byte, if the file names one.
+    pub fn kind_section(&self, kind: u8) -> Option<&str> {
+        self.kinds.iter().find(|(k, _)| *k == kind).map(|(_, s)| s.as_str())
+    }
+
+    /// Sections asked for a key in `state`, in order.
+    pub fn chain(&self, state: &str, aim: bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        if aim && state == "foot" {
+            if let Some(i) = self.index("aim") {
+                out.push(i);
+            }
+        }
+        let vehicle_state = !matches!(state, "foot" | "menu" | "common");
+        let start = self
+            .index(state)
+            .or_else(|| if vehicle_state { self.index("vehicle") } else { None })
+            .or_else(|| if state == "menu" { None } else { self.index("common") });
+        let mut at = start;
+        while let Some(i) = at {
+            if out.contains(&i) || out.len() > 12 {
+                break;
+            }
+            out.push(i);
+            at = self.sections[i].parent.as_deref().and_then(|p| self.index(p));
+        }
+        out
+    }
+
+    /// `chain` with the [wheel] section in front (used while a key holds the pad's LB, the weapon
+    /// wheel button), if the file has one.
+    pub fn with_wheel(&self, mut chain: Vec<usize>) -> Vec<usize> {
+        if let Some(i) = self.index("wheel") {
+            chain.retain(|&c| c != i);
+            chain.insert(0, i);
+        }
+        chain
+    }
+
+    /// Whether `targets` hold the pad's LB (the weapon wheel button) while the key is down.
+    pub fn holds_wheel(targets: &[Target]) -> bool {
+        targets.iter().any(|t| {
+            !t.tap
+                && match &t.what {
+                    What::Pad(p) => *p == Pad::Button(0x2),
+                    What::Key(_) => false,
+                    What::Action(n, _, _) => n == "OPEN_WHEEL_MENU",
+                }
+        })
+    }
+
+    /// What `key` does with the sections in `chain` (None: no section names it).
+    pub fn lookup<'a>(&'a self, chain: &[usize], key: u16) -> Option<&'a [Target]> {
+        for &i in chain {
+            if let Some((_, t)) = self.sections[i].binds.iter().find(|(c, _)| *c == key) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    /// Every key named anywhere (the keys worth polling).
+    pub fn keys(&self) -> Vec<u16> {
+        let mut v: Vec<u16> = self.sections.iter().flat_map(|s| s.binds.iter().map(|(c, _)| *c)).collect();
+        if let Some(a) = self.aim_key {
+            v.push(a);
+        }
+        v.extend(self.keybind.iter().map(|(_, c)| *c));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Fills in action indexes with `find` (name -> index); returns the names it could not find.
+    pub fn resolve(&mut self, find: impl Fn(&str) -> Option<usize>) -> Vec<String> {
+        let mut missing = Vec::new();
+        for s in &mut self.sections {
+            for (_, targets) in &mut s.binds {
+                for t in targets {
+                    if let What::Action(name, id, _) = &mut t.what {
+                        *id = find(name);
+                        if id.is_none() && !missing.contains(name) {
+                            missing.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    pub fn uses_pad(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|s| s.binds.iter().any(|(_, t)| t.iter().any(|t| matches!(t.what, What::Pad(_)))))
+    }
+
+    pub fn summary(&self) -> String {
+        let mut s = String::new();
+        for sec in &self.sections {
+            let _ = core::fmt::Write::write_fmt(
+                &mut s,
+                format_args!(
+                    "[{}{}] {} keys; ",
+                    sec.name,
+                    sec.parent.as_deref().map(|p| alloc::format!(" : {p}")).unwrap_or_default(),
+                    sec.binds.len()
+                ),
+            );
+        }
+        s.trim_end_matches("; ").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[options]
+aim_key = Mouse2
+tap_ms = 90
+kind.9 = boat
+
+[foot]
+W = @LS_UP
+Space = JUMP, DIVE_ASCEND
+H = tap:OPEN_WHEEL_MENU
+LShift =
+Q = pad:RB
+
+[groups]
+@LS_UP = MOVE_UD*-1 MOVE_UP_ONLY
+
+[common]
+Esc = FRONTEND_PAUSE
+LShift = SPRINT
+
+[vehicle]
+W = VEH_ACCELERATE
+
+[car : vehicle]
+Space = VEH_HANDBRAKE
+
+[aim : -]
+WheelUp = SNIPER_ZOOM_IN_SECONDARY
+"#;
+
+    #[test]
+    fn parses_sections_groups_and_options() {
+        let (c, notes) = Config::parse(SAMPLE);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(c.aim_key, Some(0x02));
+        assert_eq!(c.tap_ms, 90);
+        assert_eq!(c.kind_section(9), Some("boat"));
+        let foot = c.chain("foot", false);
+        let w = c.lookup(&foot, key_code("W").unwrap()).unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].what, What::Action("MOVE_UD".into(), None, -1.0));
+        assert!(c.lookup(&foot, key_code("H").unwrap()).unwrap()[0].tap);
+        // Empty binding stops the lookup: LShift does nothing on foot although [common] binds it.
+        assert_eq!(c.lookup(&foot, 0xA0), Some(&[][..]));
+        assert_eq!(c.lookup(&foot, 0x1B).unwrap()[0].what, What::Action("FRONTEND_PAUSE".into(), None, 1.0));
+        assert_eq!(c.lookup(&foot, key_code("Q").unwrap()).unwrap()[0].what, What::Pad(Pad::Button(3)));
+        assert!(c.uses_pad());
+    }
+
+    #[test]
+    fn chain_falls_back_and_overlays_aim() {
+        let (c, _) = Config::parse(SAMPLE);
+        let names = |v: Vec<usize>| v.into_iter().map(|i| c.sections[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(c.chain("car", false)), ["car", "vehicle", "common"]);
+        assert_eq!(names(c.chain("heli", false)), ["vehicle", "common"]);
+        assert_eq!(names(c.chain("foot", true)), ["aim", "foot", "common"]);
+        assert_eq!(names(c.chain("car", true)), ["car", "vehicle", "common"]);
+        assert_eq!(names(c.chain("menu", false)), Vec::<String>::new());
+        let car = c.chain("car", false);
+        assert_eq!(c.lookup(&car, 0x1B).unwrap()[0].what, What::Action("FRONTEND_PAUSE".into(), None, 1.0));
+    }
+
+    #[test]
+    fn notes_bad_lines_and_keeps_the_rest() {
+        let (c, notes) = Config::parse("[foot]\nW = MOVE_UD*x\nNotAKey = JUMP\nSpace = JUMP @nope\n");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        let foot = c.chain("foot", false);
+        assert_eq!(c.lookup(&foot, 0x20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn default_file_parses_cleanly() {
+        let (c, notes) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert!(notes.is_empty(), "{notes:?}");
+        for state in ["foot", "car", "motorbike", "bicycle", "boat", "heli", "plane", "passenger", "menu"] {
+            assert!(!c.chain(state, false).is_empty(), "{state}");
+        }
+    }
+
+    #[test]
+    fn mouse_settings_parse() {
+        let text = "# top\n[mouse]\n# how fast\nsensitivity = 1.0\ncamera = look\n\n[foot]\nW = JUMP\n";
+        let (c, notes) = Config::parse(text);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(c.mouse.camera, CameraMode::Look);
+        assert!(c.lookup(&c.chain("foot", false), 0x57).is_some());
+        assert_eq!(Config::parse("[mouse]\ncamera = off\n").0.mouse.camera, CameraMode::Off);
+        assert_eq!(Config::parse("[mouse]\ncamera = native\n").0.mouse.camera, CameraMode::Native);
+    }
+
+    #[test]
+    fn key_names_round_trip() {
+        for n in ["W", "7", "F10", "Mouse2", "WheelUp", "LShift", "Num8", "Period"] {
+            assert_eq!(key_name(key_code(n).unwrap()), n);
+        }
+    }
+}

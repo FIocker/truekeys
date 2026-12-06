@@ -1,0 +1,2167 @@
+//! truekeys-controls: keyboard & mouse for game.exe (the supported build) that drives the game's own
+//! control actions, per player state, instead of pretending to be a controller.
+//!
+//! Every frame: read the keys (the game's keyboard table; mouse buttons and wheel from Windows),
+//! work out the player's state (on foot, which vehicle, passenger, or a menu that took the pad),
+//! look each held key up in `truekeys.ini` (next to the game; written on first start, reloaded
+//! when saved), add up the values per action and hand them to the game's action readers
+//! ([`hooks`]). The mouse turns the camera inside the cameras' own update ([`camera`]).
+//!
+//! Log: `truekeys-run<N>.log` next to the game: the bindings read, state changes, and per key
+//! press which actions it drove and how often the game read each one (0 reads = that action
+//! doesn't do anything this way; try another action or a group).
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+#[cfg(not(test))]
+extern crate truekeys_host as host;
+
+#[cfg(not(test))]
+mod camera;
+#[cfg_attr(test, allow(dead_code))]
+mod config;
+#[cfg(not(test))]
+mod hooks;
+#[cfg(not(test))]
+mod srclookup;
+#[cfg(not(test))]
+static LOOKUP_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The native mouse look's call sites are redirected (camera.rs).
+#[cfg(not(test))]
+static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(test))]
+pub use game::*;
+
+#[cfg(not(test))]
+mod game {
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+
+    use host::sys::{self, File, WidePath};
+
+    use crate::camera;
+    use crate::config::{self, CameraMode, Config, Pad, Target, What};
+    use crate::hooks;
+
+
+    const ACTION_HASH_TABLE: usize = 0x0619_1240;
+    const PAD_ONE: usize = 0x0AB7_78D0;
+    const LOCAL_PLAYER: usize = 0x0AB5_6E38;
+    const VEHICLE_OF_PED: usize = 0x04DD_7510;
+    const DRIVER_OF_VEHICLE: usize = 0x04EB_3750;
+    const GAMEPLAY_PAD_OF_PED: usize = 0x0507_18B0;
+    const KEY_DOWN: u8 = 0x80;
+    const INI: &str = "truekeys.ini";
+    static DEFAULT_INI: &str = include_str!("../../../config/truekeys.ini");
+
+    struct Log {
+        file: Option<File>,
+        buf: String,
+        t0: u64,
+    }
+
+    impl Log {
+        fn open() -> Log {
+            let dir = sys::exe_dir();
+            let mut run = 1;
+            while run < 9999
+                && sys::file_attributes(&WidePath::join(&[&dir], &alloc::format!("truekeys-run{run}.log"))).is_some()
+            {
+                run += 1;
+            }
+            let file = File::create(&WidePath::join(&[&dir], &alloc::format!("truekeys-run{run}.log")));
+            Log { file, buf: String::new(), t0: sys::now_ms() }
+        }
+        fn line(&mut self, s: &str) {
+            let t = sys::now_ms().saturating_sub(self.t0);
+            let _ = write!(self.buf, "{:>8}.{:03} {}\n", t / 1000, t % 1000, s);
+        }
+        fn flush(&mut self) {
+            if self.buf.is_empty() {
+                return;
+            }
+            if let Some(f) = self.file.as_mut() {
+                f.write(self.buf.as_bytes());
+                f.flush();
+            }
+            self.buf.clear();
+        }
+    }
+
+    /// One key press being watched: when, and the read counters of its actions at the press.
+    struct Press {
+        at: u64,
+        state: &'static str,
+        actions: Vec<(usize, f32, [u32; 4])>,
+        unbound: Vec<String>,
+        pads: usize,
+    }
+
+    /// A key press that sends pad input, watched to learn which game actions it made the game read.
+    struct Learn {
+        code: u16,
+        label: String,
+        pads: String,
+        start: Vec<u32>,
+        before: Vec<usize>,
+        released: Option<u64>,
+    }
+
+    /// Action names from data/actions.tsv (id, hash, INPUT_name), for LEARN lines.
+    const ACTION_NAMES: &str = include_str!("../../../data/actions.tsv");
+
+    fn table_name(id: usize) -> String {
+        for line in ACTION_NAMES.lines() {
+            let mut f = line.split('\t');
+            let Some(i) = f.next().and_then(|x| usize::from_str_radix(x.trim_start_matches("0x"), 16).ok()) else { continue };
+            if i == id {
+                let n = f.nth(1).unwrap_or("").trim();
+                return if n.is_empty() { alloc::format!("#{id:03x}") } else { n.trim_start_matches("INPUT_").into() };
+            }
+        }
+        alloc::format!("#{id:03x}")
+    }
+
+    /// A plausible user-space pointer (not null, not -1, 8-byte aligned).
+    fn ptr_ok(p: usize) -> bool {
+        p > 0x10000 && p < 0x7FFF_FFFF_0000 && p & 7 == 0
+    }
+
+    /// The action's current mapping objects (action+0x00: {cap, count, ptr to mapping pointers}).
+    unsafe fn mappings(base: usize, id: usize) -> Vec<usize> {
+        mappings_in(base, hooks::PAD_ONE, id)
+    }
+
+    /// [`mappings`] of the action in the control object at `pad_rva`.
+    unsafe fn mappings_in(base: usize, pad_rva: usize, id: usize) -> Vec<usize> {
+        let Some(st) = hooks::action_state_in(base, pad_rva, id) else { return Vec::new() };
+        let action = st - 0xD0;
+        let count = ((action + 4) as *const u32).read_unaligned() as usize;
+        let array = ((action + 8) as *const usize).read_unaligned();
+        if count == 0 || count > 8 || !ptr_ok(array) {
+            return Vec::new();
+        }
+        (0..count).map(|i| ((array + 8 * i) as *const usize).read_unaligned()).filter(|&m| ptr_ok(m)).collect()
+    }
+
+    /// Points the action's mappings back at the game's lists (only mappings still holding one of
+    /// the mod's lists). Returns whether anything changed.
+    unsafe fn restore_lists(base: usize, id: usize, lists: &[(usize, usize)]) -> bool {
+        let mut changed = false;
+        for m in mappings(base, id) {
+            let cur = ((m + 0x10) as *const usize).read_unaligned();
+            if let Some(&(_, orig)) = lists.iter().find(|&&(mine, _)| mine == cur) {
+                ((m + 0x10) as *mut usize).write_unaligned(orig);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A key or mouse-button event put into the game's own input queue (0x041C94D0): source =
+    /// the key code (keyboard category), on the keyboard device's id.
+    unsafe fn push_key(base: usize, dev: u8, code: u16, down: bool) {
+        #[repr(C)]
+        struct RawEvent {
+            packed: u32,
+            flags: u32,
+            zero: u32,
+            value: f32,
+        }
+        let ev = RawEvent { packed: (u32::from(code) << 8) | u32::from(dev), flags: if down { 7 } else { 11 }, zero: 0, value: if down { 1.0 } else { 0.0 } };
+        let push: unsafe extern "system" fn(usize, *const RawEvent) = core::mem::transmute(base + 0x041C_94D0);
+        push(base + 0x0AB7_7B90, &ev);
+    }
+
+    /// One line: an action's row 0 (12 dwords), its history ring (newest first) and the clocks.
+    unsafe fn ring_dump(base: usize, id: usize) -> Option<String> {
+        let st = hooks::action_state(base, id)? as *const u8;
+        let count = st.add(4).cast::<u32>().read_unaligned();
+        let rows = st.add(8).cast::<*const u32>().read_unaligned();
+        if count == 0 || rows.is_null() {
+            return None;
+        }
+        let mut l = alloc::format!("RING {} state+0x48:", table_name(id));
+        for i in 0..4 {
+            let _ = write!(l, " {:08x}", st.add(0x48 + 4 * i).cast::<u32>().read_unaligned());
+        }
+        let _ = write!(
+            l,
+            " | clk c74={} b3f50={} frame={} | row:",
+            ((base + 0x09AB_1C74) as *const u32).read_unaligned(),
+            ((base + 0x0A9B_3F50) as *const u32).read_unaligned(),
+            ((base + 0x0A95_835C) as *const u32).read_unaligned()
+        );
+        for i in 0..12 {
+            let _ = write!(l, " {:08x}", rows.add(i).read_unaligned());
+        }
+        let row = rows.cast::<u8>();
+        let cap = row.add(0x18).cast::<u32>().read_unaligned();
+        let n = row.add(0x1C).cast::<u32>().read_unaligned();
+        let ring = row.add(0x20).cast::<*const u32>().read_unaligned();
+        let head = row.add(0x28).cast::<u32>().read_unaligned();
+        let _ = write!(l, " | ring cap={cap} n={n} head={head}:");
+        if !ring.is_null() && cap > 0 && cap < 4096 {
+            for i in 0..n.min(8) {
+                let idx = if head >= i { head - i } else { head + cap - i } % cap;
+                let e = ring.add(3 * idx as usize);
+                let _ = write!(
+                    l,
+                    " [{:08x} {} {}]",
+                    e.read_unaligned(),
+                    f32::from_bits(e.add(1).read_unaligned()),
+                    e.add(2).read_unaligned()
+                );
+            }
+        }
+        Some(l)
+    }
+
+    struct Controls {
+        kb_attached: bool,
+        /// The game's whole binding table was written to truekeys-bindings-dump.tsv (once per load).
+        binds_dumped: bool,
+        /// Native keys: action id -> (key, [(the mod's list, the game's list it replaced)]).
+        keybound: BTreeMap<usize, (u16, Vec<(usize, usize)>)>,
+        /// The second key of a two-button action (a spare key, F13-F24) the bound lists use.
+        keycombo: BTreeMap<usize, u16>,
+        /// Axis actions on two keys ([native] `ACTION-` / `ACTION+`): the halves (key, negative)
+        /// and (mod list, game list) per mapping.
+        axisbound: BTreeMap<usize, (Vec<(u16, bool)>, Vec<(usize, usize)>)>,
+        /// Mappings outside the action table that held only LB, rebound to OPEN_WHEEL_MENU's key
+        /// (the weapon wheel's input context): (mapping, the mod's list, the game's list).
+        lbmaps: Vec<(usize, usize, usize)>,
+        /// Hidden mappings already looked at: (mapping, its source list then).
+        lookup_seen: Vec<(usize, usize)>,
+        /// Rebound: the wheel's LB mapping, focus mode's L3+R3 mapping.
+        caught_wheel: bool,
+        caught_focus: bool,
+        mg_was: bool,
+        mg_ptr: (f32, f32),
+        /// The keyboard device's id (0xFF: not attached).
+        kb_dev: u8,
+        /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
+        virt_down: Vec<u16>,
+        key_taps: Vec<(u16, u64)>,
+        native_warned: alloc::collections::BTreeSet<usize>,
+        copied: BTreeMap<usize, (usize, [u32; 4])>,
+        /// Rebound actions: id -> (address of the binding source, original value).
+        rebound: BTreeMap<usize, (usize, u32)>,
+        scanned: Option<String>,
+        trace_last: BTreeMap<usize, [u32; 11]>,
+        stamp_seen: BTreeMap<usize, u32>,
+        stamp_delta: Option<u32>,
+        /// (action state, id) for every bound action, sorted by state.
+        learn_map: Vec<(usize, usize)>,
+        /// SNAP lines due: (key, at ms).
+        snaps: Vec<(u16, u64)>,
+        /// Write-side test per action: (value written last tick, ticks kept, ticks overwritten).
+        written: BTreeMap<usize, (f32, u32, u32)>,
+        /// Value changes per driven action (value, input-clock ms), oldest first.
+        hist: BTreeMap<usize, Vec<(f32, u32)>>,
+        learns: Vec<Learn>,
+        learn_map_state: &'static str,
+        log: Log,
+        hashes: Vec<u32>,
+        cfg: Config,
+        cfg_stamp: Option<(u64, u64)>,
+        cfg_check_at: u64,
+        keys: Vec<u16>,
+        down: BTreeMap<u16, bool>,
+        presses: BTreeMap<u16, Press>,
+        /// tap targets running: (action id, value, until ms) / (pad input, until).
+        taps: Vec<(usize, f32, u64)>,
+        pad_taps: Vec<(Pad, u64)>,
+        /// Mouse wheel: key held until (ms).
+        wheel_until: [u64; 2],
+        wheel_queue: i32,
+        wheel_next: u64,
+        last: BTreeMap<usize, f32>,
+        state: &'static str,
+        kind: u8,
+        enabled: bool,
+        installed: hooks::Installed,
+        names: BTreeMap<usize, String>,
+        /// Mouse: camera functions checked and raw input found.
+        cam_ok: bool,
+        /// Last camera request: (heading read, pitch read, heading asked, pitch asked).
+        cam_pending: Option<(f32, f32, f32, f32)>,
+        /// Per-second mouse report: counts, asked and done (radians), since `stats_at`.
+        stats: [f32; 6],
+        stats_at: u64,
+        wheel_ptr: (f32, f32),
+        wheel_was_open: bool,
+        ids: Ids,
+        diag_at: u64,
+        /// Zoomed-aim slow-down from the field of view (set by the slow tick, which has the game).
+        zoom: f32,
+        /// The per-frame step runs from the game's pad update.
+        frame_driven: bool,
+        frame_steps: u32,
+        last_frame_step: u64,
+        frame_report_at: u64,
+        /// The frame of the last camera request and its target (heading, pitch).
+        cam_frame: Option<u32>,
+        cam_target: (f32, f32),
+        /// Ticks and game frames since the last mouse report.
+        ticks: u32,
+        frames_at: u32,
+        diag_last: (i32, i32, i32, i32),
+        diag_warned: bool,
+        started_at: u64,
+    }
+
+    /// Actions the mouse drives.
+    #[derive(Default, Clone, Copy)]
+    struct Ids {
+        wheel: Option<usize>,
+        look_lr: Option<usize>,
+        look_ud: Option<usize>,
+        wheel_x: [Option<usize>; 2],
+        wheel_y: [Option<usize>; 2],
+    }
+
+    // --- The state, shared by the per-frame step and the slow work ----------------------------
+
+    /// The state, behind a try-lock: the per-frame step (from the game's pad update, see
+    /// [`hooks::set_frame_hook`]) skips a frame rather than wait; the slow paths (start-up,
+    /// unload) wait.
+    struct Shared {
+        busy: core::sync::atomic::AtomicBool,
+        cell: core::cell::UnsafeCell<Option<Controls>>,
+    }
+    // SAFETY: every access goes through `busy`.
+    unsafe impl Sync for Shared {}
+
+    static CONTROLS: Shared = Shared { busy: core::sync::atomic::AtomicBool::new(false), cell: core::cell::UnsafeCell::new(None) };
+
+    impl Shared {
+        fn try_with<R>(&self, f: impl FnOnce(&mut Controls) -> R) -> Option<R> {
+            if self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                return None;
+            }
+            // SAFETY: we hold `busy`.
+            let r = unsafe { (*self.cell.get()).as_mut().map(f) };
+            self.busy.store(false, Ordering::Release);
+            r
+        }
+        fn set(&self, k: Option<Controls>) {
+            while self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                core::hint::spin_loop();
+            }
+            // SAFETY: we hold `busy`.
+            unsafe { *self.cell.get() = k };
+            self.busy.store(false, Ordering::Release);
+        }
+    }
+
+    /// Called by the pad-update hook once per game frame.
+    fn on_frame() {
+        CONTROLS.try_with(|k| {
+            k.frame_steps += 1;
+            k.last_frame_step = sys::now_ms();
+            tick(k);
+            runtime::frame(k);
+        });
+    }
+
+    // --- Mouse wheel ---------------------------------------------------------------------
+
+    static WHEEL: AtomicI32 = AtomicI32::new(0);
+    static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    unsafe extern "system" fn wheel_wndproc(hwnd: host::os::Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+        if msg == camera::WM_INPUT {
+            camera::on_raw_input(lparam);
+        }
+        if msg == host::os::WM_MOUSEWHEEL {
+            let delta = ((wparam >> 16) as u16) as i16;
+            WHEEL.fetch_add(i32::from(delta.signum()), Ordering::Relaxed);
+        }
+        host::os::call_window_proc(OLD_WNDPROC.load(Ordering::Acquire), hwnd, msg, wparam, lparam)
+    }
+
+    /// Set once the window subclass is in: (hwnd, previous window procedure), for the log.
+    static HOOK_NOTE: AtomicIsize = AtomicIsize::new(0);
+
+    fn hook_wheel(hwnd: host::os::Hwnd) {
+        if hwnd.is_null() || HOOKED_HWND.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        // SAFETY: subclassing the game's own window, chaining to its previous window procedure.
+        unsafe {
+            let prev = host::os::get_window_long_ptr(hwnd, host::os::GWLP_WNDPROC);
+            if prev != 0 {
+                OLD_WNDPROC.store(prev, Ordering::Release);
+                HOOKED_HWND.store(hwnd as isize, Ordering::Release);
+                host::os::set_window_long_ptr(hwnd, host::os::GWLP_WNDPROC, wheel_wndproc as *const () as isize);
+                HOOK_NOTE.store(hwnd as isize, Ordering::Release);
+            }
+        }
+    }
+
+    // --- Player state ----------------------------------------------------------------------
+
+    /// (state name, vehicle kind byte). The kind maps to a section through `kind.N` options.
+    unsafe fn play_state(base: usize) -> (bool, bool, bool, u8) {
+        let player = ((base + LOCAL_PLAYER) as *const *const u8).read();
+        if player.is_null() {
+            return (false, false, false, 0);
+        }
+        let gameplay_pad: unsafe extern "system" fn(*const u8, u8) -> *const u8 =
+            core::mem::transmute(base + GAMEPLAY_PAD_OF_PED);
+        let own_pad = gameplay_pad(player, 1) as usize == base + PAD_ONE;
+        let vehicle_of: unsafe extern "system" fn(u32) -> *const u8 = core::mem::transmute(base + VEHICLE_OF_PED);
+        let vehicle = vehicle_of(player.add(0x9C).cast::<u32>().read_unaligned());
+        if vehicle.is_null() {
+            return (own_pad, false, false, 0);
+        }
+        let driver_of: unsafe extern "system" fn(u32) -> *const u8 = core::mem::transmute(base + DRIVER_OF_VEHICLE);
+        let driver = driver_of(vehicle.add(0x9C).cast::<u32>().read_unaligned()) == player;
+        (own_pad, true, driver, vehicle.add(0xFA).read())
+    }
+
+    fn state_name(cfg: &Config, own_pad: bool, in_vehicle: bool, driver: bool, kind: u8) -> &'static str {
+        if !own_pad {
+            return "menu";
+        }
+        if !in_vehicle {
+            return "foot";
+        }
+        if !driver {
+            return "passenger";
+        }
+        match cfg.kind_section(kind) {
+            Some("car") => "car",
+            Some("motorbike") => "motorbike",
+            Some("bicycle") => "bicycle",
+            Some("boat") => "boat",
+            Some("heli") => "heli",
+            Some("plane") => "plane",
+            _ => "vehicle",
+        }
+    }
+
+    // --- Bindings file -----------------------------------------------------------------------
+
+    fn ini_path() -> WidePath {
+        WidePath::join(&[&sys::exe_dir()], INI)
+    }
+
+    impl Controls {
+        fn action_id(&self, name: &str) -> Option<usize> {
+            // `ID_<hex>`: an action by its index (the ones with no known name, #xxx in the dump).
+            if let Some(hex) = name.strip_prefix("ID_") {
+                return usize::from_str_radix(hex, 16).ok().filter(|&i| i < self.hashes.len());
+            }
+            let h = host::hash::joaat(&alloc::format!("INPUT_{name}"));
+            self.hashes.iter().position(|&x| x == h)
+        }
+
+        /// Reads the bindings file if it changed (or `force`).
+        fn load_config(&mut self, force: bool) {
+            let path = ini_path();
+            if sys::file_attributes(&path).is_none() {
+                let ok = sys::write_file_atomic(&path, DEFAULT_INI.as_bytes());
+                let l = alloc::format!("CONFIG {INI} not found: wrote the default ({})", if ok { "ok" } else { "FAILED" });
+                self.log.line(&l);
+            }
+            let stamp = sys::file_stamp(&path);
+            if !force && stamp == self.cfg_stamp {
+                return;
+            }
+            self.cfg_stamp = stamp;
+            let text = match sys::read_file(&path, 1 << 20) {
+                Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                None => {
+                    self.log.line("CONFIG could not read the file; keeping the bindings in use");
+                    return;
+                }
+            };
+            let (mut cfg, notes) = Config::parse(&text);
+            for n in &notes {
+                let l = alloc::format!("CONFIG {INI} {n}");
+                self.log.line(&l);
+            }
+            let missing = cfg.resolve(|n| self.action_id(n));
+            if !missing.is_empty() {
+                let l = alloc::format!("CONFIG not in the game's action table (ignored): {}", missing.join(" "));
+                self.log.line(&l);
+            }
+            self.names.clear();
+            for s in &cfg.sections {
+                for (_, ts) in &s.binds {
+                    for t in ts {
+                        if let What::Action(n, Some(id), _) = &t.what {
+                            self.names.insert(*id, n.clone());
+                        }
+                    }
+                }
+            }
+            if cfg.uses_pad() && !self.installed.pad {
+                self.log.line("CONFIG uses pad: targets but the pad hooks are not installed (another hook holds them?)");
+            }
+            let l = alloc::format!(
+                "CONFIG loaded: {} problem line(s); aim key {}; {}",
+                notes.len(),
+                cfg.aim_key.map(config::key_name).unwrap_or_else(|| String::from("none")),
+                cfg.summary()
+            );
+            self.log.line(&l);
+            self.keys = cfg.keys();
+            self.cfg = cfg;
+        }
+
+        fn name(&self, id: usize) -> String {
+            self.names.get(&id).cloned().unwrap_or_else(|| alloc::format!("#{id:03x}"))
+        }
+    }
+
+    fn reads(id: usize) -> [u32; 4] {
+        [
+            hooks::READ_NOW[id].load(Ordering::Relaxed),
+            hooks::READ_PREV[id].load(Ordering::Relaxed),
+            hooks::READ_PRESS[id].load(Ordering::Relaxed),
+            hooks::READ_HIST[id].load(Ordering::Relaxed),
+        ]
+    }
+
+    // --- Per frame ---------------------------------------------------------------------------
+
+    /// Square root without libm (Newton steps from a bit-level guess).
+    fn sqrt(v: f32) -> f32 {
+        if v <= 0.0 {
+            return 0.0;
+        }
+        let mut x = f32::from_bits((v.to_bits() >> 1) + 0x1FBD_1DF5);
+        for _ in 0..3 {
+            x = 0.5 * (x + v / x);
+        }
+        x
+    }
+
+    /// The mouse: the camera (direct requests or look actions), or the weapon wheel's pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn mouse(k: &mut Controls, base: usize, state: &str, aim: bool, wheel_held: bool, dx: i32, dy: i32, values: &mut BTreeMap<usize, f32>) {
+        let m = k.cfg.mouse;
+        // The wheel is open while a key holds its action or the pad's LB (Tab = pad:LB).
+        let wheel_open = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
+        if wheel_open {
+            if !k.wheel_was_open {
+                k.wheel_ptr = (0.0, 0.0);
+            }
+            k.wheel_was_open = true;
+            let s = 0.004 * m.wheel_sensitivity;
+            let (mut x, mut y) = (k.wheel_ptr.0 + dx as f32 * s, k.wheel_ptr.1 + dy as f32 * s);
+            let len2 = x * x + y * y;
+            let len = sqrt(len2);
+            if len > 1.0 {
+                x /= len;
+                y /= len;
+            }
+            k.wheel_ptr = (x, y);
+            if len > 0.3 {
+                for (ids, v) in [(k.ids.wheel_x, x), (k.ids.wheel_y, y)] {
+                    for id in ids.into_iter().flatten() {
+                        *values.entry(id).or_insert(0.0) += v;
+                    }
+                }
+                // Also as the right stick (stick y: down is +, like the mouse).
+                hooks::set_right_stick(Some((x, y)));
+            } else {
+                hooks::set_right_stick(None);
+            }
+            return;
+        }
+        if k.wheel_was_open {
+            hooks::set_right_stick(None);
+        }
+        k.wheel_was_open = false;
+        let mut mult = m.sensitivity;
+        if state != "foot" {
+            mult *= m.vehicle_sensitivity;
+        }
+        if aim {
+            mult *= m.aim_sensitivity;
+            if m.zoom_scale {
+                mult *= k.zoom;
+            }
+        }
+        let ydir = if m.invert_y { 1.0 } else { -1.0 };
+        match m.camera {
+            CameraMode::Direct if k.cam_ok => {
+                // SAFETY: the game thread, functions checked at start.
+                let frame = unsafe { camera::frame(base) };
+                let same_frame = k.cam_frame == Some(frame);
+                if !same_frame {
+                    if let Some((h0, p0, ah, ap)) = k.cam_pending.take() {
+                        // The camera has used the last request: what did it do?
+                        // SAFETY: as above.
+                        let (h, p) = unsafe { camera::relative(base) };
+                        k.stats[2] += ah;
+                        k.stats[3] += ap;
+                        k.stats[4] += camera::diff(h0, h);
+                        k.stats[5] += p - p0;
+                    }
+                }
+                if dx == 0 && dy == 0 {
+                    return;
+                }
+                let r = camera::RADIANS_PER_COUNT * mult;
+                let (dh, dp) = (-(dx as f32) * r, ydir * dy as f32 * r);
+                // Several ticks in one frame: add onto this frame's request (the camera hasn't
+                // moved yet, so reading it again would drop the earlier movement). New frame:
+                // start from where the camera is now.
+                let (h, p, ah0, ap0, h0, p0) = match (same_frame, k.cam_pending) {
+                    (true, Some((h0, p0, ah, ap))) => (k.cam_target.0, k.cam_target.1, ah, ap, h0, p0),
+                    _ => {
+                        // SAFETY: as above.
+                        let (h, p) = unsafe { camera::relative(base) };
+                        (h, p, 0.0, 0.0, h, p)
+                    }
+                };
+                // SAFETY: as above.
+                k.cam_target = unsafe { camera::turn(base, h, p, dh, dp) };
+                k.cam_frame = Some(frame);
+                k.cam_pending = Some((h0, p0, ah0 + dh, ap0 + dp));
+                k.stats[0] += dx as f32;
+                k.stats[1] += dy as f32;
+            }
+            CameraMode::Look => {
+                // Stick-like: counts per tick to a deflection (full at ~40 counts a frame).
+                let s = 0.025 * mult;
+                let (x, y) = ((dx as f32 * s).clamp(-1.0, 1.0), (-ydir * dy as f32 * s).clamp(-1.0, 1.0));
+                for (id, v) in [(k.ids.look_lr, x), (k.ids.look_ud, y)] {
+                    if let Some(id) = id {
+                        if v != 0.0 {
+                            *values.entry(id).or_insert(0.0) += v;
+                        }
+                    }
+                }
+                k.stats[0] += dx as f32;
+                k.stats[1] += dy as f32;
+            }
+            _ => {}
+        }
+    }
+
+    /// Slow jobs, a few times a second: bindings file, field of view, log.
+    /// The slow work (settings reload, caught mappings, scans, reports), a few times a second.
+    /// `fov`: the gameplay camera's field of view (0 = unknown).
+    fn slow_tick(fov: f32, k: &mut Controls) {
+        let now = sys::now_ms();
+        // Mappings outside the action table, caught as the game walks them (srclookup), rebound to
+        // the native key of the action they stand in for, as every action mapping is:
+        // * only LB: the weapon wheel's input context (one keeps the wheel open while held) ->
+        //   OPEN_WHEEL_MENU's key;
+        // * L3 + R3 together: focus mode's combo in another context (aiming: focus dropped after
+        //   about a second with only the action table's mapping on the key) -> SPECIAL_ABILITY's key.
+        // Other L3 / R3 mappings are logged once and left alone.
+        {
+            let caught = crate::srclookup::take_lb_mappings();
+            let key_of = |n: &str| k.cfg.keybind.iter().find(|(a, _)| a == n).map(|&(_, c)| c);
+            let wheel_key = key_of("OPEN_WHEEL_MENU");
+            let focus_key = key_of("SPECIAL_ABILITY");
+            if !caught.is_empty() {
+                let base = host::hooks::game_base();
+                for m in caught {
+                    // SAFETY: a live mapping object the game's own walk just passed (0x60 bytes),
+                    // its source list checked before use; the new list comes from the game's
+                    // allocator, as for the action mappings.
+                    let line = unsafe {
+                        let binding = ((m + 0x18) as *const u32).read_unaligned();
+                        let cur = ((m + 0x10) as *const usize).read_unaligned();
+                        if k.lookup_seen.contains(&(m, cur)) || k.lbmaps.iter().any(|&(mm, mine, _)| mm == m && mine == cur) {
+                            continue;
+                        }
+                        if k.lookup_seen.len() < 512 {
+                            k.lookup_seen.push((m, cur));
+                        }
+                        let mut srcs = Vec::new();
+                        let mut count = 0usize;
+                        let mut entries = 0usize;
+                        if ptr_ok(cur) {
+                            count = ((cur + 4) as *const u32).read_unaligned() as usize;
+                            entries = ((cur + 8) as *const usize).read_unaligned();
+                            if count <= 8 && ptr_ok(entries) {
+                                for i in 0..count {
+                                    srcs.push(((entries + 12 * i) as *const u32).read_unaligned());
+                                }
+                            }
+                        }
+                        let only_lb = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3008);
+                        let focus = srcs.contains(&0x300A) && srcs.contains(&0x300D) && srcs.iter().all(|&v| v == 0x300A || v == 0x300D);
+                        let (tag, key) = if only_lb { ("WHEELMAP", wheel_key) } else if focus { ("FOCUSMAP", focus_key) } else { ("LOOKUP", None) };
+                        let mut what = String::from("left alone");
+                        if let (Some(key), true) = (key, count <= 4 && srcs.len() == count) {
+                            let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base + 0x04D9_C140);
+                            let list = alloc_fn(8, 0x10 + 12 * count + 4);
+                            if ptr_ok(list) {
+                                (list as *mut u32).write_unaligned(count as u32);
+                                ((list + 4) as *mut u32).write_unaligned(count as u32);
+                                ((list + 8) as *mut usize).write_unaligned(list + 0x10);
+                                for i in 0..count {
+                                    let third = ((entries + 12 * i + 8) as *const u32).read_unaligned();
+                                    ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(key), 0xF000, third]);
+                                }
+                                ((m + 0x10) as *mut usize).write_unaligned(list);
+                                match k.lbmaps.iter().position(|&(mm, _, _)| mm == m) {
+                                    Some(i) => k.lbmaps[i] = (m, list, k.lbmaps[i].2),
+                                    None => k.lbmaps.push((m, list, cur)),
+                                }
+                                let mark: unsafe extern "system" fn(usize) = core::mem::transmute(base + 0x01BA_5250);
+                                mark(base + 0x0AB7_7B90);
+                                what = alloc::format!("rebound to {} (native)", config::key_name(key));
+                                if only_lb {
+                                    k.caught_wheel = true;
+                                } else {
+                                    k.caught_focus = true;
+                                }
+                                // Both found: the lookup hook is not needed any more; take it out so
+                                // nothing of it stays in the game's hot input code.
+                                if k.caught_wheel && k.caught_focus && crate::LOOKUP_HOOKED.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                                    hooks::uninstall_lookup(base);
+                                    what.push_str("; lookup hook removed");
+                                }
+                            }
+                        }
+                        alloc::format!("{tag} mapping {m:#x} binding {binding:x} sources {srcs:x?}: {what}")
+                    };
+                    k.log.line(&line);
+                }
+            }
+        }
+        if now >= k.cfg_check_at {
+            k.cfg_check_at = now + 1000;
+            k.load_config(false);
+        }
+        k.zoom = if fov > 1.0 { (fov / 50.0).clamp(0.05, 1.0) } else { 1.0 };
+
+        // REBIND: an action's binding source (action+0x28) set to another input, so the game's
+        // own input update drives it. The original is put back when the line goes away or the
+        // mod unloads.
+        let want: Vec<(usize, u32)> = k.cfg.rebind.iter().filter_map(|(n, v)| k.action_id(n).map(|id| (id, *v))).collect();
+        let base_now = host::hooks::game_base();
+        // Undo rebinds no longer wanted.
+        let stale: Vec<usize> = k.rebound.keys().copied().filter(|id| !want.iter().any(|(w, _)| w == id)).collect();
+        for id in stale {
+            let (addr, orig) = k.rebound.remove(&id).unwrap();
+            // SAFETY: the address the mod wrote before, inside the live action object.
+            unsafe { (addr as *mut u32).write_unaligned(orig) };
+            let l = alloc::format!("REBIND {} back to {orig:#x}", table_name(id));
+            k.log.line(&l);
+        }
+        for (id, v) in want {
+            // SAFETY: action+0x28 is the first binding entry's source in the live action object.
+            if let Some(st) = unsafe { hooks::action_state(base_now, id) } {
+                // The live list: action+0x10 -> mapping object, +0x10 -> source list
+                // {count, cap, entries}, first entry's source.
+                let addr = unsafe {
+                    let m = ((st - 0xD0 + 0x10) as *const usize).read_unaligned();
+                    let list = if m > 0x10000 { ((m + 0x10) as *const usize).read_unaligned() } else { 0 };
+                    let entries = if list > 0x10000 { ((list + 8) as *const usize).read_unaligned() } else { 0 };
+                    if entries > 0x10000 { entries } else { st - 0xD0 + 0x28 }
+                };
+                let cur = unsafe { (addr as *const u32).read_unaligned() };
+                if cur != v {
+                    let orig = k.rebound.get(&id).map_or(cur, |r| r.1);
+                    unsafe { (addr as *mut u32).write_unaligned(v) };
+                    k.rebound.insert(id, (addr, orig));
+                    let l = alloc::format!("REBIND {} source {orig:#x} -> {v:#x}", table_name(id));
+                    k.log.line(&l);
+                }
+            }
+        }
+
+        let entry_of = |id: usize| -> Option<usize> {
+            // A plausible user-space pointer (not null, not -1, 8-byte aligned).
+            let ok = |p: usize| p > 0x10000 && p < 0x7FFF_FFFF_0000 && p & 7 == 0;
+            // SAFETY: action+0x10 -> mapping object, +0x10 -> list {count, cap, entries}; every
+            // pointer is checked before it is read through. Actions without a mapping are skipped.
+            unsafe {
+                let st = hooks::action_state(base_now, id)?;
+                let m = ((st - 0xD0 + 0x10) as *const usize).read_unaligned();
+                if !ok(m) { return None }
+                let list = ((m + 0x10) as *const usize).read_unaligned();
+                if !ok(list) { return None }
+                let n = (list as *const u32).read_unaligned();
+                if n == 0 || n > 16 { return None }
+                let e = ((list + 8) as *const usize).read_unaligned();
+                ok(e).then_some(e)
+            }
+        };
+        // KEYBIND (native keyboard). The game has a keyboard device (0x149AB1BC0) that it polls
+        // but never attaches to the player's controls, and no action has a key in its bindings.
+        // The mod attaches the device once (0x041C9310) and gives each action in [native] its own
+        // source list holding the key (source category 0x0000 = keyboard, the VK code), then
+        // marks the routing for rebuild (0x01BA5250); the game drives the action from then on.
+        //
+        // Layout (read from 0x141405630 / 0x141405790 / 0x1452467C0): action+0x00 is
+        // {cap, count, ptr} of mapping pointers; mapping+0x10 points at a source list
+        // {u32, u32 count, entries*} with 12-byte entries {source, second source (0xF000 = none),
+        // u32}. The list belongs to the control preset and is shared by every action using that
+        // preset mapping, so it is never edited: the mapping is pointed at a list of the mod's
+        // instead. The mapping's per-source arrays were sized for the original count, so the
+        // mod's list always has exactly that many entries (all the same key).
+        {
+            const KEYBOARD_DEVICE: usize = 0x09AB_1BC0;
+            const GET_DEVICE_ID: usize = 0x0545_79F0;
+            const ATTACH_DEVICE: usize = 0x041C_9310;
+            const MARK_ROUTING_DIRTY: usize = 0x01BA_5250;
+            const MAPPER: usize = 0x0AB7_7B90;
+            const ALLOC: usize = 0x04D9_C140;
+            let mut want: BTreeMap<usize, u16> = BTreeMap::new();
+            let mut want_combo: BTreeMap<usize, u16> = BTreeMap::new();
+            // `ACTION-` / `ACTION+`: one half of a stick axis on a key (both halves -> one list).
+            let mut want_axis: BTreeMap<usize, Vec<(u16, bool)>> = BTreeMap::new();
+            for (n, c) in &k.cfg.keybind {
+                let half = n.strip_suffix('-').map(|b| (b, true)).or_else(|| n.strip_suffix('+').map(|b| (b, false)));
+                if let Some((bare, neg)) = half {
+                    if let Some(id) = k.action_id(bare) {
+                        let v = want_axis.entry(id).or_default();
+                        if !v.iter().any(|&(kc, ng)| kc == *c && ng == neg) {
+                            v.push((*c, neg));
+                        }
+                    }
+                    continue;
+                }
+                if let Some(id) = k.action_id(n) {
+                    if let Some(first) = want.get(&id) {
+                        // A spare key (F13-F24) as an action's second key: its combo partner. A
+                        // pad combo (focus mode: L3 + R3) needs two different sources held; one key
+                        // in both entries fires once but never counts as held. The second entry
+                        // gets the spare key, which a `key:` alias holds with the first.
+                        if first != c && (0x7C..=0x87).contains(c) && !want_combo.contains_key(&id) {
+                            want_combo.insert(id, *c);
+                        } else if first != c && k.native_warned.insert(id | 0x1000_0000) {
+                            let l = alloc::format!(
+                                "KEYBIND {n}: one key per action ({} kept, {} ignored); use a key: alias for more",
+                                config::key_name(*first),
+                                config::key_name(*c)
+                            );
+                            k.log.line(&l);
+                        }
+                    } else {
+                        want.insert(id, *c);
+                    }
+                }
+            }
+            // Not while the game has a full rebind pending (it would replace the mappings).
+            // SAFETY: a flag byte in the mapped image.
+            let rebind_pending = unsafe { ((base_now + MAPPER + 0x2788) as *const u8).read_volatile() } != 0;
+            let mut changed = false;
+            let (mut fresh, mut again) = (0u32, 0u32);
+            // SAFETY: game functions at their checked addresses, called with the game's own
+            // objects; every pointer is checked before it is followed, and a mapping is only
+            // touched while it is in its action's current mapping array.
+            unsafe {
+                if !want.is_empty() && !k.kb_attached {
+                    let get_id: unsafe extern "system" fn(usize) -> u8 = core::mem::transmute(base_now + GET_DEVICE_ID);
+                    let dev = get_id(base_now + KEYBOARD_DEVICE);
+                    if dev < 32 {
+                        let attach: unsafe extern "system" fn(u8) = core::mem::transmute(base_now + ATTACH_DEVICE);
+                        attach(dev);
+                        k.kb_dev = dev;
+                    }
+                    k.kb_attached = true;
+                    let l = alloc::format!("KEYBIND keyboard device id {dev} {}", if dev < 32 { "attached to the player's mapper" } else { "not registered: not attached" });
+                    k.log.line(&l);
+                }
+                // Undo actions no longer wanted, or whose key changed.
+                let stale: Vec<usize> = k
+                    .keybound
+                    .iter()
+                    .filter(|(id, b)| want.get(id) != Some(&b.0) || want_combo.get(id) != k.keycombo.get(id))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in stale {
+                    let (_, lists) = k.keybound.remove(&id).unwrap();
+                    k.keycombo.remove(&id);
+                    changed |= restore_lists(base_now, id, &lists);
+                    let l = alloc::format!("KEYBIND {} back to its controller binding", table_name(id));
+                    k.log.line(&l);
+                }
+                if !rebind_pending {
+                    for (&id, &key) in &want {
+                        let maps = mappings(base_now, id);
+                        if maps.is_empty() {
+                            if k.native_warned.insert(id | 0x2000_0000) {
+                                let l = alloc::format!("KEYBIND {}: no mapping (not bound in this control scheme); skipped", table_name(id));
+                                k.log.line(&l);
+                            }
+                            continue;
+                        }
+                        let known = k.keybound.contains_key(&id);
+                        let second = want_combo.get(&id).copied();
+                        match second {
+                            Some(c2) => {
+                                k.keycombo.insert(id, c2);
+                            }
+                            None => {
+                                k.keycombo.remove(&id);
+                            }
+                        }
+                        let rec = k.keybound.entry(id).or_insert((key, Vec::new()));
+                        for m in maps {
+                            let cur = ((m + 0x10) as *const usize).read_unaligned();
+                            if rec.1.iter().any(|&(mine, _)| mine == cur) {
+                                continue;
+                            }
+                            if !ptr_ok(cur) {
+                                continue;
+                            }
+                            let count = ((cur + 4) as *const u32).read_unaligned() as usize;
+                            let entries = ((cur + 8) as *const usize).read_unaligned();
+                            if count == 0 || count > 4 || !ptr_ok(entries) {
+                                continue;
+                            }
+                            let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base_now + ALLOC);
+                            let list = alloc_fn(8, 0x10 + 12 * count + 4);
+                            if !ptr_ok(list) {
+                                continue;
+                            }
+                            (list as *mut u32).write_unaligned(count as u32);
+                            ((list + 4) as *mut u32).write_unaligned(count as u32);
+                            ((list + 8) as *mut usize).write_unaligned(list + 0x10);
+                            for i in 0..count {
+                                let third = ((entries + 12 * i + 8) as *const u32).read_unaligned();
+                                let kc = if i > 0 { second.unwrap_or(key) } else { key };
+                                ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(kc), 0xF000, third]);
+                            }
+                            ((m + 0x10) as *mut usize).write_unaligned(list);
+                            rec.1.push((list, cur));
+                            changed = true;
+                            if known { again += 1 } else { fresh += 1 }
+                        }
+                    }
+                }
+                // Axis halves: one list per mapping with an entry per half, the entry's flag byte
+                // (low byte of the third field) 1 = negative half, 0 = positive half, as the game's
+                // own stick entries (GAME_MENU_STICK_UP: 0x3011 / 1; _DOWN: 0x3011 / 0).
+                let stale_axis: Vec<usize> = k.axisbound.iter().filter(|(id, b)| want_axis.get(id) != Some(&b.0)).map(|(id, _)| *id).collect();
+                for id in stale_axis {
+                    let (_, lists) = k.axisbound.remove(&id).unwrap();
+                    changed |= restore_lists(base_now, id, &lists);
+                }
+                if !rebind_pending {
+                    for (&id, halves) in &want_axis {
+                        let maps = mappings(base_now, id);
+                        if maps.is_empty() {
+                            if k.native_warned.insert(id | 0x2000_0000) {
+                                let l = alloc::format!("KEYBIND {}: no mapping (not bound in this control scheme); skipped", table_name(id));
+                                k.log.line(&l);
+                            }
+                            continue;
+                        }
+                        let rec = k.axisbound.entry(id).or_insert((halves.clone(), Vec::new()));
+                        for m in maps {
+                            let cur = ((m + 0x10) as *const usize).read_unaligned();
+                            if rec.1.iter().any(|&(mine, _)| mine == cur) || !ptr_ok(cur) {
+                                continue;
+                            }
+                            let count = ((cur + 4) as *const u32).read_unaligned() as usize;
+                            let entries = ((cur + 8) as *const usize).read_unaligned();
+                            if count == 0 || count > 4 || !ptr_ok(entries) {
+                                continue;
+                            }
+                            let third0 = ((entries + 8) as *const u32).read_unaligned() & 0xFFFF_FF00;
+                            let n = halves.len();
+                            // The game sizes a mapping's per-entry state by its own list: a list of
+                            // another length overruns it (crash). Same length only.
+                            if n != count {
+                                if k.native_warned.insert(id | 0x4000_0000) {
+                                    let l = alloc::format!("KEYBIND {}: {n} axis halves but the game's list has {count} entr(y/ies); skipped", table_name(id));
+                                    k.log.line(&l);
+                                }
+                                continue;
+                            }
+                            let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base_now + ALLOC);
+                            let list = alloc_fn(8, 0x10 + 12 * n + 4);
+                            if !ptr_ok(list) {
+                                continue;
+                            }
+                            (list as *mut u32).write_unaligned(n as u32);
+                            ((list + 4) as *mut u32).write_unaligned(n as u32);
+                            ((list + 8) as *mut usize).write_unaligned(list + 0x10);
+                            for (i, &(key, neg)) in halves.iter().enumerate() {
+                                ((list + 0x10 + 12 * i) as *mut [u32; 3]).write_unaligned([u32::from(key), 0xF000, third0 | u32::from(neg)]);
+                            }
+                            ((m + 0x10) as *mut usize).write_unaligned(list);
+                            rec.1.push((list, cur));
+                            changed = true;
+                            fresh += 1;
+                        }
+                    }
+                }
+                // Once per load: every action's bindings as the game set them up (the game's own
+                // lists, not the mod's), to truekeys-bindings-dump.tsv: id, name, then per mapping
+                // `kind:binding=source[+second][/third] ...` (kind = the descriptor's vtable RVA).
+                if !k.binds_dumped && !rebind_pending {
+                    k.binds_dumped = true;
+                    let mut out = String::from("id\tname\tmappings\n");
+                    let mut bound = 0;
+                    for id in 0..hooks::ACTIONS {
+                        let mut line = alloc::format!("{id:#05x}\t{}\t", table_name(id));
+                        let mine = k.keybound.get(&id).map(|b| b.1.clone()).unwrap_or_default();
+                        let maps = mappings(base_now, id);
+                        if !maps.is_empty() {
+                            bound += 1;
+                        }
+                        for (mi, m) in maps.iter().enumerate() {
+                            let desc = ((m + 0x08) as *const usize).read_unaligned();
+                            let kind = if ptr_ok(desc) { ((desc as *const usize).read_unaligned()).wrapping_sub(base_now) } else { 0 };
+                            let binding = ((m + 0x18) as *const u32).read_unaligned();
+                            let mut cur = ((m + 0x10) as *const usize).read_unaligned();
+                            if let Some(&(_, orig)) = mine.iter().find(|&&(l, _)| l == cur) {
+                                cur = orig;
+                            }
+                            if mi > 0 {
+                                line.push_str(" | ");
+                            }
+                            let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{kind:x}:{binding:x}="));
+                            if !ptr_ok(cur) {
+                                line.push('?');
+                                continue;
+                            }
+                            let count = ((cur + 4) as *const u32).read_unaligned() as usize;
+                            let entries = ((cur + 8) as *const usize).read_unaligned();
+                            if count > 8 || !ptr_ok(entries) {
+                                line.push('?');
+                                continue;
+                            }
+                            for i in 0..count {
+                                let e = ((entries + 12 * i) as *const [u32; 3]).read_unaligned();
+                                let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{}{:x}", if i > 0 { "," } else { "" }, e[0]));
+                                if e[1] != 0xF000 {
+                                    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("+{:x}", e[1]));
+                                }
+                                if e[2] != 0 {
+                                    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("/{:x}", e[2]));
+                                }
+                            }
+                        }
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                    let ok = sys::write_file_atomic(&WidePath::join(&[&sys::exe_dir()], "truekeys-bindings-dump.tsv"), out.as_bytes());
+                    let l = alloc::format!("BINDDUMP {bound} of {} actions have bindings -> truekeys-bindings-dump.tsv ({})", hooks::ACTIONS, if ok { "written" } else { "FAILED" });
+                    k.log.line(&l);
+                }
+                if changed {
+                    let mark: unsafe extern "system" fn(usize) = core::mem::transmute(base_now + MARK_ROUTING_DIRTY);
+                    mark(base_now + MAPPER);
+                    let l = alloc::format!(
+                        "KEYBIND {fresh} actions bound to keys, {again} bound again after the game rebuilt them; routing marked for rebuild"
+                    );
+                    k.log.line(&l);
+                    if fresh > 0 {
+                        let mut by_key: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+                        for (id, (key, _)) in &k.keybound {
+                            by_key.entry(*key).or_default().push(table_name(*id));
+                        }
+                        for (key, names) in by_key {
+                            let l = alloc::format!("KEYBIND {} = {}", config::key_name(key), names.join(" "));
+                            k.log.line(&l);
+                        }
+                    }
+                }
+            }
+        }
+
+        // REBIND_COPY: an action's first live source entry (16 bytes) replaced by another
+        // action's, e.g. COVER=JUMP. Put back on change/unload.
+        let wantc: Vec<(usize, usize)> = k.cfg.rebind_copy.iter().filter_map(|(a, b)| Some((k.action_id(a)?, k.action_id(b)?))).collect();
+        let stalec: Vec<usize> = k.copied.keys().copied().filter(|id| !wantc.iter().any(|(w, _)| w == id)).collect();
+        for id in stalec {
+            let (addr, orig) = k.copied.remove(&id).unwrap();
+            // SAFETY: the entry the mod overwrote before.
+            unsafe { (addr as *mut [u32; 4]).write_unaligned(orig) };
+            let l = alloc::format!("REBIND_COPY {} back to {:08x?}", table_name(id), orig);
+            k.log.line(&l);
+        }
+        for (dst, src) in wantc {
+            if let (Some(d), Some(sa)) = (entry_of(dst), entry_of(src)) {
+                // SAFETY: two live 16-byte source entries.
+                unsafe {
+                    let new = (sa as *const [u32; 4]).read_unaligned();
+                    let cur = (d as *const [u32; 4]).read_unaligned();
+                    if cur != new {
+                        let orig = k.copied.get(&dst).map_or(cur, |c| c.1);
+                        (d as *mut [u32; 4]).write_unaligned(new);
+                        k.copied.insert(dst, (d, orig));
+                        let l = alloc::format!("REBIND_COPY {} entry {:08x?} -> {:08x?} (from {})", table_name(dst), orig, new, table_name(src));
+                        k.log.line(&l);
+                    }
+                }
+            }
+        }
+
+        // SCAN: where the scan action's binding lives (read-only search, once per action name):
+        // its learned source code, its action pointer and state pointer, in the pad object and
+        // the action block.
+        if let Some(name) = k.cfg.scan_action.clone() {
+            if k.scanned.as_deref() != Some(name.as_str()) {
+                k.scanned = Some(name.clone());
+                if let Some(id) = k.action_id(&name) {
+                    let base = host::hooks::game_base();
+                    // SAFETY: reads inside the pad object (its known size) and the action block
+                    // the pad points at (count * 0x160 bytes, as the game's own reset loop uses).
+                    unsafe {
+                        if let Some(st) = hooks::action_state(base, id) {
+                            let action = st - 0xD0;
+                            let src = hooks::learn::SOURCES[id].load(Ordering::Relaxed);
+                            let pad = base + 0x0AB7_78D0;
+                            let mut l = alloc::format!("SCAN {name}: id {id:#x} action {action:#x} state {st:#x} source {src:#x} | binding u32 {:08x}", ((pad + 0x2A50 + 4 * id) as *const u32).read_unaligned());
+                            let look = |from: usize, len: usize, tag: &str, l: &mut String| {
+                                let mut n = 0;
+                                let mut off = 0;
+                                while off + 8 <= len && n < 40 {
+                                    let p = from + off;
+                                    let v32 = (p as *const u32).read_unaligned();
+                                    let v64 = (p as *const usize).read_unaligned();
+                                    if (src != 0 && v32 == src) || v64 == action || v64 == st || (v32 & 0xFFFF == id as u32 && v32 >> 16 != 0 && off % 4 == 0 && false) {
+                                        let what = if v64 == action { "action" } else if v64 == st { "state" } else { "source" };
+                                        let _ = write!(l, " | {tag}+{off:#x}={what}");
+                                        n += 1;
+                                    }
+                                    off += 4;
+                                }
+                            };
+                            look(pad, 0x3000, "pad", &mut l);
+                            // The action block: from the lowest to the highest resolved action
+                            // (all live objects), so the search stays in mapped memory.
+                            let lo = k.learn_map.iter().map(|&(s, _)| s - 0xD0).min().unwrap_or(0);
+                            let hi = k.learn_map.iter().map(|&(s, _)| s - 0xD0 + 0x160).max().unwrap_or(0);
+                            let _ = write!(l, " | actions {lo:#x}..{hi:#x}");
+                            if lo != 0 && hi > lo && hi - lo <= 900 * 0x160 {
+                                look(lo, hi - lo, "block", &mut l);
+                            }
+                            k.log.line(&l);
+                            // The object's first 0x40 bytes, and 0x40 bytes where +0x08 / +0x10 /
+                            // +0x20 point (the binding list the input update may really use).
+                            let mut l = alloc::format!("SCAN {name} object:");
+                            for i in 0..16 {
+                                let _ = write!(l, " {:08x}", ((action + 4 * i) as *const u32).read_unaligned());
+                            }
+                            k.log.line(&l);
+                            for off in [0x08usize, 0x10, 0x20] {
+                                let p = ((action + off) as *const usize).read_unaligned();
+                                let mut l = alloc::format!("SCAN {name} +{off:#x} -> {p:#x} (action{:+#x}):", p as isize - action as isize);
+                                if p > 0x10000 && p < 0x7FFF_FFFF_0000 && (p & 0xFFF) <= 0xFC0 {
+                                    for i in 0..16 {
+                                        let _ = write!(l, " {:08x}", ((p + 4 * i) as *const u32).read_unaligned());
+                                    }
+                                }
+                                k.log.line(&l);
+                            }
+                            // The mapping object +0x10 points at, and what its own pointers lead to.
+                            let m = ((action + 0x10) as *const usize).read_unaligned();
+                            let ok = |p: usize| p > 0x10000 && p < 0x7FFF_FFFF_0000 && (p & 0xFFF) <= 0xF80;
+                            let dump = |tag: &str, p: usize, l: &mut String| {
+                                let _ = write!(l, " || {tag} {p:#x}:");
+                                if ok(p) {
+                                    for i in 0..32 {
+                                        let _ = write!(l, " {:08x}", ((p + 4 * i) as *const u32).read_unaligned());
+                                    }
+                                }
+                            };
+                            if ok(m) {
+                                let mut l = alloc::format!("SCAN {name} mapping (game vtable rva {:#x})", ((m as *const usize).read_unaligned()).wrapping_sub(host::hooks::game_base()));
+                                dump("M", m, &mut l);
+                                for off in [0x08usize, 0x10] {
+                                    let p = ((m + off) as *const usize).read_unaligned();
+                                    dump(if off == 8 { "M+8->" } else { "M+0x10->" }, p, &mut l);
+                                }
+                                k.log.line(&l);
+                            }
+                            // Binding sources of every bound action (+0x00 count, +0x28.. entries
+                            // of 0x10 bytes: source u32, ?, ?): types by the high byte.
+                            let mut types: BTreeMap<u32, (u32, String)> = BTreeMap::new();
+                            for &(st2, id2) in &k.learn_map {
+                                let a2 = st2 - 0xD0;
+                                let n = ((a2) as *const u32).read_unaligned().min(4);
+                                for j in 0..n as usize {
+                                    let src = ((a2 + 0x28 + 0x10 * j) as *const u32).read_unaligned();
+                                    let e = types.entry(src >> 8).or_insert((0, String::new()));
+                                    e.0 += 1;
+                                    if e.1.len() < 120 {
+                                        let _ = write!(e.1, " {}={src:#x}", table_name(id2));
+                                    }
+                                }
+                            }
+                            for (t, (n, ex)) in types {
+                                let l = alloc::format!("SCAN source type {t:#x}: {n} bindings, e.g.{ex}");
+                                k.log.line(&l);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+
+        // The per-frame step: if the pad update stopped calling it for a second, run it from here.
+        let stalled = k.frame_driven && now.saturating_sub(k.last_frame_step) > 1000 && k.last_frame_step != 0;
+        if !k.frame_driven || stalled {
+            tick(k);
+        }
+        if now >= k.frame_report_at + 5000 {
+            let l = alloc::format!(
+                "FRAME {} per-frame steps in the last {} ms{}",
+                k.frame_steps,
+                now.saturating_sub(k.frame_report_at),
+                if stalled { " (stalled: running from the slow work)" } else { "" }
+            );
+            k.log.line(&l);
+            k.frame_steps = 0;
+            k.frame_report_at = now;
+        }
+        k.log.flush();
+    }
+
+    /// The per-frame step: keys, state, actions, mouse.
+    fn tick(k: &mut Controls) {
+        let base = host::hooks::game_base();
+        if base == 0 {
+            return;
+        }
+        let now = sys::now_ms();
+
+        // Keys. The game's keyboard table has the keyboard (only while the game has focus);
+        // mouse buttons come from Windows while the game's window is in front.
+        let focus = host::os::focused_window();
+        if let Some(h) = focus {
+            hook_wheel(h);
+        }
+        // Scroll notches become key presses one at a time: each press lasts wheel_ms, then the key
+        // stays up for a gap before the next, and at most 2 notches wait (a fast spin is 1-2
+        // steps, not a jump through the whole list).
+        let wheel = WHEEL.swap(0, Ordering::Relaxed);
+        if wheel != 0 {
+            if k.wheel_queue.signum() != wheel.signum() {
+                k.wheel_queue = 0;
+            }
+            k.wheel_queue = (k.wheel_queue + wheel).clamp(-2, 2);
+        }
+        if k.wheel_queue != 0 && now >= k.wheel_next {
+            let i = if k.wheel_queue > 0 { 0 } else { 1 };
+            k.wheel_until[i] = now + k.cfg.wheel_ms;
+            k.wheel_next = now + k.cfg.wheel_ms + k.cfg.wheel_gap_ms;
+            k.wheel_queue -= k.wheel_queue.signum();
+        }
+        let table = host::keys::read_game_keyboard();
+        let mut held: Vec<u16> = Vec::new();
+        for &code in &k.keys {
+            let down = match code {
+                config::WHEEL_UP => now < k.wheel_until[0],
+                config::WHEEL_DOWN => now < k.wheel_until[1],
+                c if config::is_mouse_button(c) => focus.is_some() && host::os::async_key_down(i32::from(c)),
+                c => table.0[usize::from(c)] & KEY_DOWN != 0,
+            };
+            if down {
+                held.push(code);
+            }
+        }
+
+        // State.
+        // SAFETY: the supported image is mapped at `base`; plain reads of the game's player data.
+        let (own_pad, in_vehicle, driver, kind) = unsafe { play_state(base) };
+        let state = state_name(&k.cfg, own_pad, in_vehicle, driver, kind);
+        if state != k.state || (in_vehicle && kind != k.kind) {
+            let l = alloc::format!("STATE {state}{}", if in_vehicle { alloc::format!(" (kind {kind})") } else { String::new() });
+            k.log.line(&l);
+            k.state = state;
+            k.kind = kind;
+        }
+        let aim = k.cfg.aim_key.is_some_and(|a| held.contains(&a));
+        let mut chain = k.cfg.chain(state, aim);
+        // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
+        let wheel_key = held.iter().any(|&c| {
+            k.cfg.lookup(&chain, c).is_some_and(Config::holds_wheel)
+                || k.cfg.keybind.iter().any(|(n, kc)| *kc == c && n == "OPEN_WHEEL_MENU")
+        });
+        if wheel_key {
+            chain = k.cfg.with_wheel(k.cfg.chain(state, false));
+        }
+        let aim = aim && !wheel_key;
+        let frame = hooks::learn::next_frame();
+        if k.learn_map_state != state {
+            k.learn_map_state = state;
+            let mut map = Vec::with_capacity(hooks::ACTIONS);
+            for id in 0..hooks::ACTIONS {
+                // SAFETY: as for play_state.
+                if let Some(st) = unsafe { hooks::action_state(base, id) } {
+                    map.push((st, id));
+                }
+            }
+            map.sort_unstable();
+            hooks::learn::set_map(&map);
+            k.learn_map = map;
+        }
+        let layer = if wheel_key { "+wheel" } else if aim { "+aim" } else { "" };
+
+        // Add up what the held keys drive.
+        let mut values: BTreeMap<usize, f32> = BTreeMap::new();
+        let mut buttons = 0u32;
+        let (mut lt, mut rt) = (0.0f32, 0.0f32);
+        let mut stick: Option<(f32, f32)> = None;
+        let pad = |p: Pad, buttons: &mut u32, lt: &mut f32, rt: &mut f32, stick: &mut Option<(f32, f32)>| match p {
+            Pad::Button(i) => *buttons |= 1 << i,
+            Pad::LeftTrigger => *lt = 1.0,
+            Pad::RightTrigger => *rt = 1.0,
+            Pad::LeftStick(x, y) => {
+                let (sx, sy) = stick.unwrap_or((0.0, 0.0));
+                *stick = Some(((sx + x).clamp(-1.0, 1.0), (sy + y).clamp(-1.0, 1.0)));
+            }
+        };
+        let enabled = k.enabled;
+        let mut new_presses: Vec<(u16, Vec<Target>)> = Vec::new();
+        // Keys the mod presses in the game's input queue this tick.
+        let mut virt: Vec<u16> = Vec::new();
+        if enabled {
+            for &code in &held {
+                let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
+                let pressed = !k.down.get(&code).copied().unwrap_or(false);
+                if pressed {
+                    new_presses.push((code, targets.to_vec()));
+                }
+                for t in targets {
+                    match (&t.what, t.tap) {
+                        (What::Action(_, Some(id), v), false) => *values.entry(*id).or_insert(0.0) += *v,
+                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, *v, now + k.cfg.tap_ms)),
+                        (What::Pad(p), false) => pad(*p, &mut buttons, &mut lt, &mut rt, &mut stick),
+                        (What::Pad(p), true) if pressed => k.pad_taps.push((*p, now + k.cfg.tap_ms)),
+                        (What::Key(c), false) => virt.push(*c),
+                        (What::Key(c), true) if pressed => k.key_taps.push((*c, now + k.cfg.tap_ms)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let wheel_held = buttons & (1 << 2) != 0 || wheel_key;
+        k.taps.retain(|&(_, _, until)| now < until);
+        k.pad_taps.retain(|&(_, until)| now < until);
+        k.key_taps.retain(|&(_, until)| now < until);
+        if enabled {
+            virt.extend(k.key_taps.iter().map(|&(c, _)| c));
+            // Native mouse buttons: the game's keyboard device doesn't see them, so the mod
+            // presses their codes for it.
+            for &c in &held {
+                if config::is_mouse_button(c) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) {
+                    virt.push(c);
+                }
+            }
+        }
+        virt.sort_unstable();
+        virt.dedup();
+        if k.kb_dev < 32 {
+            // SAFETY: the game's own event queue function, with the attached keyboard's id.
+            unsafe {
+                for &c in &virt {
+                    if !k.virt_down.contains(&c) {
+                        push_key(base, k.kb_dev, c, true);
+                    }
+                }
+                for &c in &k.virt_down {
+                    if !virt.contains(&c) {
+                        push_key(base, k.kb_dev, c, false);
+                    }
+                }
+            }
+            k.virt_down = virt;
+        }
+        if enabled {
+            for &(id, v, _) in &k.taps {
+                *values.entry(id).or_insert(0.0) += v;
+            }
+            for &(p, _) in &k.pad_taps {
+                pad(p, &mut buttons, &mut lt, &mut rt, &mut stick);
+            }
+        }
+
+        // The mouse (only for the game's own window, not in menus that took the pad).
+        let wheel_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
+        let live = enabled && focus.is_some() && state != "menu";
+        // Lockpick minigames (slim jim, hotwire): open while the game reads the LOCKPICK_* stick
+        // actions (hooks.rs minigame_seen). The mouse is then a stick of its own: moved by the
+        // mouse, held where it is left, inside the stick's circle; it drives the right-stick
+        // actions (LOCKPICK_RIGHT_*, LOCKPICK_SINGLE_STICK_*) as their values, natively.
+        const MG: [&str; 6] = [
+            "LOCKPICK_LEFT_LR", "LOCKPICK_LEFT_UD", "LOCKPICK_RIGHT_LR", "LOCKPICK_RIGHT_UD",
+            "LOCKPICK_SINGLE_STICK_LR", "LOCKPICK_SINGLE_STICK_UD",
+        ];
+        let mg_ids: Vec<Option<usize>> = MG.iter().map(|n| k.action_id(n)).collect();
+        for (slot, id) in hooks::MINIGAME_STATES.iter().zip(&mg_ids) {
+            // SAFETY: as for play_state; reads only.
+            let st = id.and_then(|id| unsafe { hooks::action_state(base, id) }).unwrap_or(0);
+            slot.store(st, Ordering::Relaxed);
+        }
+        let seen = hooks::MINIGAME_FRAME.load(Ordering::Relaxed);
+        let minigame = seen != 0 && frame.wrapping_sub(seen) <= 6;
+        if minigame != k.mg_was {
+            k.mg_was = minigame;
+            k.mg_ptr = (0.0, 0.0);
+            let l = alloc::format!("MINIGAME {} ({state})", if minigame { "open: mouse = right stick, WASD = left stick" } else { "closed" });
+            k.log.line(&l);
+        }
+        let native = k.cfg.mouse.camera == CameraMode::Native && crate::LOOK_HOOKED.load(Ordering::Relaxed);
+        if minigame && live {
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let (dx, dy) = camera::take();
+            let sens = 0.004 * k.cfg.mouse.wheel_sensitivity;
+            let (mut x, mut y) = (k.mg_ptr.0 + dx as f32 * sens, k.mg_ptr.1 + dy as f32 * sens);
+            let len = sqrt(x * x + y * y);
+            if len > 1.0 {
+                x /= len;
+                y /= len;
+            }
+            k.mg_ptr = (x, y);
+            // Stick axes: right is +, down is + (as the mouse).
+            for (i, v) in [(2usize, x), (3, y), (4, x), (5, y)] {
+                if let Some(id) = mg_ids[i] {
+                    if v != 0.0 {
+                        *values.entry(id).or_insert(0.0) += v;
+                    }
+                }
+            }
+            k.cam_pending = None;
+        } else if native && live && !wheel_now {
+            // The cameras take the counts themselves (camera.rs look_pull), inside their update.
+            let m = k.cfg.mouse;
+            let mut mult = m.sensitivity;
+            if state != "foot" {
+                mult *= m.vehicle_sensitivity;
+            }
+            if aim {
+                mult *= m.aim_sensitivity;
+            }
+            camera::NATIVE_SCALE.store((camera::RADIANS_PER_COUNT * mult).to_bits(), Ordering::Relaxed);
+            camera::NATIVE_INVERT.store(m.invert_y, Ordering::Relaxed);
+            camera::NATIVE_ON.store(true, Ordering::Release);
+            if k.wheel_was_open {
+                hooks::set_right_stick(None);
+                k.wheel_was_open = false;
+            }
+            k.cam_pending = None;
+        } else {
+            camera::NATIVE_ON.store(false, Ordering::Release);
+            let (mdx, mdy) = camera::take();
+            if live {
+                let mut cfg_mouse = k.cfg.mouse;
+                if cfg_mouse.camera == CameraMode::Native {
+                    // Not hooked: the old way.
+                    cfg_mouse.camera = CameraMode::Direct;
+                }
+                let keep = k.cfg.mouse;
+                k.cfg.mouse = cfg_mouse;
+                mouse(k, base, state, aim, wheel_held, mdx, mdy, &mut values);
+                k.cfg.mouse = keep;
+            } else {
+                k.cam_pending = None;
+                hooks::set_right_stick(None);
+            }
+        }
+        // Mouse input diagnostics: the window hook, and what reaches it (every 3 s while it changes).
+        let note = HOOK_NOTE.swap(0, Ordering::AcqRel);
+        if note != 0 {
+            let l = alloc::format!(
+                "MOUSE window hook on window {note:#x} (previous procedure {:#x})",
+                OLD_WNDPROC.load(Ordering::Relaxed)
+            );
+            k.log.line(&l);
+        }
+        if now >= k.diag_at + 3000 {
+            k.diag_at = now;
+            let seen = camera::SEEN.load(Ordering::Relaxed);
+            let d = (
+                seen,
+                camera::raw_events(),
+                camera::FAILED.load(Ordering::Relaxed),
+                camera::ABSOLUTE.load(Ordering::Relaxed),
+            );
+            if d != k.diag_last {
+                let l = alloc::format!(
+                    "MOUSE input so far: {} WM_INPUT seen, {} moves read, {} reads failed (last {}), {} absolute (ignored); focus {}",
+                    d.0, d.1, d.2, camera::LAST_FAIL.load(Ordering::Relaxed), d.3, focus.is_some()
+                );
+                k.log.line(&l);
+                k.diag_last = d;
+            } else if seen == 0 && !k.diag_warned && focus.is_some() && now > k.started_at + 15000 {
+                k.diag_warned = true;
+                k.log.line("MOUSE no WM_INPUT has reached the mod's window hook in 15 s (does the host pass raw mouse input? does the hook sit on the right window?)");
+            }
+        }
+        k.ticks += 1;
+        if now >= k.stats_at + 1000 {
+            {
+                let calls = camera::LOOK_CALLS_SEEN.swap(0, Ordering::Relaxed);
+                let (dx, dy) = (camera::LOOK_DX.swap(0, Ordering::Relaxed), camera::LOOK_DY.swap(0, Ordering::Relaxed));
+                let (h, p) = (camera::LOOK_MRAD_H.swap(0, Ordering::Relaxed), camera::LOOK_MRAD_P.swap(0, Ordering::Relaxed));
+                if dx != 0 || dy != 0 {
+                    let deg = 180.0 / core::f32::consts::PI / 1000.0;
+                    let l = alloc::format!(
+                        "MOUSE 1s (native): counts {dx:+},{dy:+} | turned heading {:+.1}° pitch {:+.1}° | camera look updates {calls}",
+                        h as f32 * deg,
+                        p as f32 * deg
+                    );
+                    k.log.line(&l);
+                }
+            }
+            let s = k.stats;
+            // SAFETY: as for play_state.
+            let frame_now = unsafe { camera::frame(base) };
+            let frames = frame_now.wrapping_sub(k.frames_at);
+            k.frames_at = frame_now;
+            let ticks = core::mem::take(&mut k.ticks);
+            if s[0] != 0.0 || s[1] != 0.0 {
+                let l = alloc::format!("MOUSE cadence: {ticks} mod ticks, {frames} game frames in {} ms", now - k.stats_at);
+                k.log.line(&l);
+                let deg = 180.0 / core::f32::consts::PI;
+                let l = alloc::format!(
+                    "MOUSE 1s ({}): counts {:+.0},{:+.0} | asked heading {:+.1}° pitch {:+.1}° | camera moved {:+.1}° / {:+.1}° | raw events {}",
+                    k.cfg.mouse.camera.name(),
+                    s[0], s[1], s[2] * deg, s[3] * deg, s[4] * deg, s[5] * deg,
+                    camera::raw_events()
+                );
+                k.log.line(&l);
+            }
+            k.stats = [0.0; 6];
+            k.stats_at = now;
+        }
+
+        // Publish: every action with a value now or last tick (so "just released" reads right).
+        let mut drive = Vec::new();
+        let mut unbound: Vec<usize> = Vec::new();
+        let mut next_last = BTreeMap::new();
+        for (&id, &v) in values.iter() {
+            let v = v.clamp(-1.0, 1.0);
+            if v != 0.0 {
+                next_last.insert(id, v);
+            }
+        }
+        // History per action (value changes on the game's input clock), kept 3 s after the last
+        // change to 0 so hold-time and tap checks after a release still see the press.
+        // SAFETY: the input clock is a u32 in the mapped image.
+        let clock = unsafe { ((base + hooks::INPUT_CLOCK) as *const u32).read_unaligned() };
+        let ids: Vec<usize> = next_last.keys().chain(k.last.keys()).chain(k.hist.keys()).copied().collect();
+        for &id in &ids {
+            let v = next_last.get(&id).copied().unwrap_or(0.0);
+            let h = k.hist.entry(id).or_default();
+            if h.last().map(|e| e.0) != Some(v) && !(h.is_empty() && v == 0.0) {
+                h.push((v, clock));
+                if h.len() > hooks::RING {
+                    h.remove(0);
+                }
+            }
+        }
+        k.hist.retain(|_, h| h.last().is_some_and(|&(v, t)| v != 0.0 || clock.wrapping_sub(t) < 3000));
+        for id in ids {
+            if drive.iter().any(|d: &hooks::Drive| d.id == id) || unbound.contains(&id) {
+                continue;
+            }
+            // SAFETY: as for play_state.
+            match unsafe { hooks::action_state(base, id) } {
+                Some(state) => drive.push(hooks::Drive {
+                    state,
+                    id,
+                    cur: next_last.get(&id).copied().unwrap_or(0.0),
+                    prev: k.last.get(&id).copied().unwrap_or(0.0),
+                    history: k.hist.get(&id).cloned().unwrap_or_default(),
+                }),
+                None => unbound.push(id),
+            }
+        }
+        // Write-side test: also write these actions into the game's real row 0 (value, sources,
+        // a history entry on change, the "has value" flag), and check next tick whether the game
+        // kept what was written.
+        // NATIVE: actions pressed through the game's own per-action input entry
+        // (0x1441CBF80, the function the input update calls per action): a packet with the
+        // action's index (+0x18), scheme (+0x1A) and one (source, value) pair (+0x2C count, +0x30
+        // pairs). The game then sets the value, history, flags and stamp itself and calls the
+        // action's listeners (what makes cover, jump... happen). Sent every tick the key holds it.
+        if !k.cfg.native_actions.is_empty() {
+            if !k.native_warned.contains(&0x4000_0000) {
+                k.native_warned.insert(0x4000_0000);
+                let ids: Vec<Option<usize>> = k.cfg.native_actions.iter().map(|n| k.action_id(n)).collect();
+                let l = alloc::format!("NATIVE on for {:?} -> ids {:?}", k.cfg.native_actions, ids);
+                k.log.line(&l);
+            }
+            const INPUT_ENTRY: usize = 0x041C_BF80;
+            const PAD_ONE: usize = 0x0AB7_78D0;
+            for d in &drive {
+                if !k.cfg.native_actions.iter().any(|n| k.action_id(n) == Some(d.id)) {
+                    continue;
+                }
+                if d.cur == 0.0 {
+                    continue;
+                }
+                // SAFETY: the binding table and action array are the pad's own (PAD_ONE); the
+                // index is checked against the action's address before calling the game.
+                unsafe {
+                    let pad = base + PAD_ONE;
+                    let binding = ((pad + 0x2A50 + 4 * d.id) as *const u32).read_unaligned();
+                    let index = (binding & 0xFFFF) as usize;
+                    let scheme = (binding >> 16) as u8;
+                    let array = ((pad + 0x308) as *const usize).read_unaligned();
+                    let action = d.state - 0xD0;
+                    if array == 0 || array + index * 0x160 != action {
+                        if k.native_warned.insert(d.id) {
+                            let l = alloc::format!("NATIVE {}: index {index:#x} does not point at the action ({:#x} vs {action:#x}); not sent", k.name(d.id), array + index * 0x160);
+                            k.log.line(&l);
+                        }
+                        continue;
+                    }
+                    // Source in row form: the live binding entry's source << 8 | 1 (RB 0x300b ->
+                    // 0x00300b01, as a real press writes it).
+                    let m = ((action + 0x10) as *const usize).read_unaligned();
+                    let list = if m > 0x10000 { ((m + 0x10) as *const usize).read_unaligned() } else { 0 };
+                    let entry = if list > 0x10000 { ((list + 8) as *const usize).read_unaligned() } else { 0 };
+                    let src = if entry > 0x10000 { ((entry as *const u32).read_unaligned() << 8) | 1 } else { 0x00F0_00FF };
+                    #[repr(C, align(16))]
+                    struct Packet([u8; 0x60]);
+                    let mut pk = Packet([0; 0x60]);
+                    let pair: [u32; 2] = [src, d.cur.to_bits()];
+                    pk.0[0x18..0x1A].copy_from_slice(&(index as u16).to_le_bytes());
+                    pk.0[0x1A] = scheme;
+                    pk.0[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+                    pk.0[0x30..0x38].copy_from_slice(&(pair.as_ptr() as u64).to_le_bytes());
+                    let f: unsafe extern "system" fn(*mut u8, u32) = core::mem::transmute(base + INPUT_ENTRY);
+                    f(pk.0.as_mut_ptr(), 1);
+                    if k.native_warned.insert(d.id | 0x8000_0000) {
+                        let l = alloc::format!("NATIVE {}: sent through the game's input entry (index {index:#x}, scheme {scheme}, source {src:#x})", k.name(d.id));
+                        k.log.line(&l);
+                    }
+                }
+            }
+        }
+        if !k.cfg.write_actions.is_empty() {
+            let wanted: Vec<usize> = k.cfg.write_actions.iter().filter_map(|n| k.action_id(n)).collect();
+            let frame_now = unsafe { camera::frame(base) };
+            // Learn the stamp counter: when a wanted action changes and the mod didn't write it
+            // (a real press), its +0x114 stamp minus the frame counter is the offset.
+            for &id in &wanted {
+                if drive.iter().any(|d| d.id == id && (d.cur != 0.0 || d.prev != 0.0)) {
+                    continue;
+                }
+                // SAFETY: as for play_state; reads only.
+                if let Some(st) = unsafe { hooks::action_state(base, id) } {
+                    let stamp = unsafe { ((st - 0xD0 + 0x114) as *const u32).read_unaligned() };
+                    let real = unsafe { (((st + 8) as *const *const u32).read_unaligned()).read_unaligned() } != 0x00F0_00FF;
+                    let last = k.stamp_seen.insert(id, stamp);
+                    if real && last.is_some_and(|l| l != stamp) {
+                        let delta = (stamp & 0xFF).wrapping_sub(frame_now) & 0xFF;
+                        if k.stamp_delta != Some(delta) {
+                            k.stamp_delta = Some(delta);
+                            let l = alloc::format!("STAMP {}: real change, stamp {stamp:#x}, frame {frame_now:#x}, offset {delta:#x}", k.name(id));
+                            k.log.line(&l);
+                        }
+                    }
+                }
+            }
+            // Per tick, the way the game's own update treats a pressed action:
+            // previous <- current, current <- the key's value, a ring entry when the value
+            // changes, the stamp's low byte = frame + offset every tick, flags 0x04 "just
+            // pressed" on the first tick, 0x01 while held. Kept up one extra tick after release
+            // so "previous" drops back to 0 too.
+            let mut track: Vec<usize> = drive.iter().filter(|d| wanted.contains(&d.id) && (d.cur != 0.0 || d.prev != 0.0)).map(|d| d.id).collect();
+            for &id in k.written.keys() {
+                if !track.contains(&id) {
+                    track.push(id);
+                }
+            }
+            for id in track {
+                let v = drive.iter().find(|d| d.id == id).map_or(0.0, |d| d.cur);
+                // SAFETY: as for play_state; the state's row array has a row (checked), the ring
+                // index stays below its capacity.
+                let Some(st) = (unsafe { hooks::action_state(base, id) }) else { continue };
+                let w = k.written.entry(id).or_insert((0.0, 0, 0));
+                let finished;
+                unsafe {
+                    let st = st as *mut u8;
+                    let rows = st.add(8).cast::<*mut u32>().read_unaligned();
+                    if st.add(4).cast::<u32>().read_unaligned() == 0 || rows.is_null() {
+                        continue;
+                    }
+                    let src = match hooks::learn::SOURCES[id].load(Ordering::Relaxed) {
+                        0 => 0x00F0_00FF,
+                        s => s,
+                    };
+                    let (old_src, old) = (rows.read_unaligned(), f32::from_bits(rows.add(1).read_unaligned()));
+                    if w.0 != 0.0 {
+                        if old == w.0 { w.1 += 1 } else { w.2 += 1 }
+                    }
+                    rows.add(2).write_unaligned(old_src);
+                    rows.add(3).write_unaligned(old.to_bits());
+                    rows.write_unaligned(if v != 0.0 { src } else { 0x00F0_00FF });
+                    rows.add(1).write_unaligned(v.to_bits());
+                    if old != v {
+                        let cap = rows.add(6).read_unaligned();
+                        let n = rows.add(7).read_unaligned();
+                        let ring = (rows.add(8).cast::<u64>().read_unaligned()) as *mut u32;
+                        let head = rows.add(10).read_unaligned();
+                        if !ring.is_null() && cap > 0 && cap <= 1024 {
+                            let h = (head + 1) % cap;
+                            let e = ring.add(3 * h as usize);
+                            e.write_unaligned(if v != 0.0 { src } else { 0x00F0_00FF });
+                            e.add(1).write_unaligned(v.to_bits());
+                            e.add(2).write_unaligned(clock);
+                            rows.add(10).write_unaligned(h);
+                            rows.add(7).write_unaligned((n + 1).min(cap));
+                        }
+                    }
+                    let action = st.sub(0xD0);
+                    let sp = action.add(0x114).cast::<u32>();
+                    let lo = frame_now.wrapping_add(k.stamp_delta.unwrap_or(0x24)) & 0xFF;
+                    sp.write_unaligned(0x0100_0000 | (sp.read_unaligned() & 0x00FF_FF00) | lo);
+                    let flags = action.add(0x158);
+                    let mut f = flags.read();
+                    if v != 0.0 {
+                        f = (f | 0x01) & !0x10;
+                        if old == 0.0 { f |= 0x04 } else { f &= !0x04 }
+                    } else {
+                        f &= !0x05;
+                    }
+                    flags.write(f);
+                    w.0 = v;
+                    finished = v == 0.0 && old == 0.0;
+                }
+                if finished {
+                    let (_, kept, lost) = k.written.remove(&id).unwrap();
+                    let l = alloc::format!(
+                        "WRITE {}: the game kept the written value on {kept} ticks, overwrote it on {lost} (source {:08x})",
+                        k.name(id),
+                        hooks::learn::SOURCES[id].load(Ordering::Relaxed)
+                    );
+                    k.log.line(&l);
+                }
+            }
+        }
+        hooks::publish(&drive);
+        if k.installed.pad {
+            hooks::set_pad(buttons, lt, rt, stick);
+            // Keys a host also puts on its stand-in pad (for start-up screens): while
+            // the mod is on, their pad presses are dropped and only the mod's actions count.
+            let mut mask = 0u32;
+            if k.enabled {
+                for (vk, index) in hooks::STAND_IN {
+                    if table.0[usize::from(vk)] & KEY_DOWN != 0 {
+                        mask |= 1 << index;
+                    }
+                }
+            }
+            hooks::set_suppress(mask);
+            hooks::set_take_keys(k.enabled);
+        }
+        k.last = next_last;
+
+
+        // Learn: for a key that sends pad input, which game actions the game read (non-zero)
+        // from the press until shortly after release, leaving out ones already active before.
+        // Native keys (keybind) get a learn window too, labelled "native".
+        let native_new: Vec<u16> = held
+            .iter()
+            .copied()
+            .filter(|c| !k.down.get(c).copied().unwrap_or(false) && k.cfg.keybind.iter().any(|(_, kc)| kc == c))
+            .filter(|c| !new_presses.iter().any(|(nc, _)| nc == c))
+            .collect();
+        for code in native_new {
+            let start: Vec<u32> = hooks::learn::HITS.iter().map(|h| h.load(Ordering::Relaxed)).collect();
+            let before: Vec<usize> = (0..hooks::ACTIONS)
+                .filter(|&id| frame.wrapping_sub(hooks::learn::LAST[id].load(Ordering::Relaxed)) <= 3)
+                .collect();
+            let l = alloc::format!("DOWN {} in {state}{layer}: native", config::key_name(code));
+            k.log.line(&l);
+            k.learns.push(Learn { code, label: alloc::format!("{state}{layer}"), pads: String::from("native"), start, before, released: None });
+        }
+        for (code, targets) in &new_presses {
+            let pads: Vec<String> = targets
+                .iter()
+                .filter_map(|t| match t.what {
+                    What::Pad(p) => Some(alloc::format!("pad:{}", config::pad_name(p))),
+                    What::Key(c) => Some(alloc::format!("key:{}", config::key_name(c))),
+                    _ => None,
+                })
+                .collect();
+            if pads.is_empty() {
+                continue;
+            }
+            let start: Vec<u32> = hooks::learn::HITS.iter().map(|h| h.load(Ordering::Relaxed)).collect();
+            let before: Vec<usize> = (0..hooks::ACTIONS)
+                .filter(|&id| frame.wrapping_sub(hooks::learn::LAST[id].load(Ordering::Relaxed)) <= 3)
+                .collect();
+            k.learns.push(Learn {
+                code: *code,
+                label: alloc::format!("{state}{layer}"),
+                pads: pads.join("+"),
+                start,
+                before,
+                released: None,
+            });
+        }
+        let mut done = Vec::new();
+        for (i, l) in k.learns.iter_mut().enumerate() {
+            if l.released.is_none() && !held.contains(&l.code) {
+                l.released = Some(now);
+            }
+            if l.released.is_some_and(|t| now > t + 100) {
+                done.push(i);
+            }
+        }
+        for i in done.into_iter().rev() {
+            let l = k.learns.remove(i);
+            let mut got: Vec<(u32, usize)> = (0..hooks::ACTIONS)
+                .filter(|id| !l.before.contains(id))
+                .map(|id| (hooks::learn::HITS[id].load(Ordering::Relaxed).wrapping_sub(l.start[id]), id))
+                .filter(|&(n, _)| n > 0)
+                .collect();
+            got.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut line = alloc::format!("LEARN {} in {} via {}:", config::key_name(l.code), l.label, l.pads);
+            if got.is_empty() {
+                line.push_str(" nothing read");
+            }
+            for (n, id) in got.iter().take(16) {
+                let _ = write!(line, " {}({n})", table_name(*id));
+            }
+            k.log.line(&line);
+            // RING: the first learned action's row and its history ring, as the game wrote them.
+            if let Some(&(_, id)) = got.first() {
+                // SAFETY: as for play_state; the row and ring are the game's own live data.
+                if let Some(line) = unsafe { ring_dump(base, id) } {
+                    k.log.line(&line);
+                }
+            }
+        }
+
+        // SNAP: the snap action's whole object and row 0, 80 ms into each key press.
+        let snap_ids: Vec<usize> = k.cfg.snap_action.as_deref().unwrap_or("").split_whitespace().filter_map(|n| k.action_id(n)).collect();
+        if !snap_ids.is_empty() {
+            for (code, _) in &new_presses {
+                k.snaps.push((*code, now + 80));
+            }
+            let due: Vec<(u16, u64)> = k.snaps.iter().copied().filter(|&(_, t)| now >= t).collect();
+            k.snaps.retain(|&(_, t)| now < t);
+            for (code, _) in due {
+              for &id in &snap_ids {
+                // SAFETY: as for play_state; reads only.
+                if let Some(st) = unsafe { hooks::action_state(base, id) } {
+                    let mut l = alloc::format!(
+                        "SNAP {} via {} held={} frame={:#x}:",
+                        table_name(id),
+                        config::key_name(code),
+                        held.contains(&code),
+                        unsafe { camera::frame(base) }
+                    );
+                    unsafe {
+                        let a = (st - 0xD0) as *const u8;
+                        for i in 0..0x160 / 4 {
+                            if i % 8 == 0 {
+                                let _ = write!(l, " |{:03x}", i * 4);
+                            }
+                            let _ = write!(l, " {:08x}", a.add(i * 4).cast::<u32>().read_unaligned());
+                        }
+                        let rows = (st as *const u8).add(8).cast::<*const u32>().read_unaligned();
+                        if !rows.is_null() {
+                            let _ = write!(l, " || row0:");
+                            for i in 0..12 {
+                                let _ = write!(l, " {:08x}", rows.add(i).read_unaligned());
+                            }
+                        }
+                    }
+                    k.log.line(&l);
+                }
+              }
+            }
+        }
+
+        // TRACE: the snap actions' key fields on every tick they change (whole-press comparison).
+        for &id in &snap_ids {
+            // SAFETY: as for play_state; reads only.
+            if let Some(st) = unsafe { hooks::action_state(base, id) } {
+                let f = unsafe {
+                    let a = (st - 0xD0) as *const u8;
+                    let r = |o: usize| a.add(o).cast::<u32>().read_unaligned();
+                    [r(0xE0), r(0xE4), r(0xE8), r(0xEC), r(0x108), r(0x114), r(0x158), r(0x118), r(0x11C), r(0x10C), r(0x110)]
+                };
+                if k.trace_last.get(&id) != Some(&f) {
+                    let keys: Vec<String> = held.iter().map(|&c| String::from(config::key_name(c))).collect();
+                    let l = alloc::format!(
+                        "TRACE {} f={:#x} keys={} | src {:08x} cur {:08x} psrc {:08x} prev {:08x} head {} stamp {:08x} flags {:08x} 118 {:08x} 11c {:08x} 10c {:08x} 110 {:08x}",
+                        table_name(id), unsafe { camera::frame(base) } & 0xFFF, keys.join("+"),
+                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10]
+                    );
+                    k.log.line(&l);
+                    k.trace_last.insert(id, f);
+                }
+            }
+        }
+
+        // Watch presses: at release, log what the key drove and how often the game read it.
+        for (code, targets) in new_presses {
+            // DOWN: the press as it happens, for the live view (tools/guide.py /live).
+            let sends: Vec<String> = targets
+                .iter()
+                .map(|t| {
+                    let w = match &t.what {
+                        What::Action(n, _, v) if *v != 1.0 => alloc::format!("{n}*{v}"),
+                        What::Action(n, _, _) => n.clone(),
+                        What::Pad(p) => alloc::format!("pad:{}", config::pad_name(*p)),
+                        What::Key(c) => alloc::format!("key:{}", config::key_name(*c)),
+                    };
+                    if t.tap { alloc::format!("tap:{w}") } else { w }
+                })
+                .collect();
+            let l = alloc::format!("DOWN {} in {state}{layer}: {}", config::key_name(code), sends.join(" "));
+            k.log.line(&l);
+            let mut actions = Vec::new();
+            let mut names_unbound = Vec::new();
+            let mut pads = 0;
+            for t in &targets {
+                match &t.what {
+                    What::Action(n, Some(id), v) => {
+                        if unbound.contains(id) {
+                            names_unbound.push(n.clone());
+                        } else {
+                            actions.push((*id, *v, reads(*id)));
+                        }
+                    }
+                    What::Action(n, None, _) => names_unbound.push(alloc::format!("{n}?")),
+                    What::Pad(_) | What::Key(_) => pads += 1,
+                }
+            }
+            k.presses.insert(code, Press { at: now, state, actions, unbound: names_unbound, pads });
+        }
+        let released: Vec<u16> = k.presses.keys().copied().filter(|c| !held.contains(c)).collect();
+        for code in released {
+            let p = k.presses.remove(&code).unwrap();
+            let mut l = alloc::format!(
+                "KEY {} {:.2}s in {}{}:",
+                config::key_name(code),
+                (now - p.at) as f32 / 1000.0,
+                p.state,
+                if aim { "+aim" } else { "" }
+            );
+            for (id, v, r0) in &p.actions {
+                let r = reads(*id);
+                let _ = write!(
+                    l,
+                    " {}{} {}/{}/{}/{}",
+                    k.name(*id),
+                    if *v != 1.0 { alloc::format!("*{v}") } else { String::new() },
+                    r[0].wrapping_sub(r0[0]),
+                    r[1].wrapping_sub(r0[1]),
+                    r[2].wrapping_sub(r0[2]),
+                    r[3].wrapping_sub(r0[3])
+                );
+            }
+            if !p.unbound.is_empty() {
+                let _ = write!(l, " | not bound now: {}", p.unbound.join(" "));
+            }
+            if p.pads > 0 {
+                let _ = write!(l, " | {} pad input(s)", p.pads);
+            }
+            k.log.line(&l);
+        }
+        k.down.clear();
+        for code in held {
+            k.down.insert(code, true);
+        }
+    }
+
+    /// Reads the action table, installs the hooks and starts the per-frame step. False when the
+    /// game isn't the supported build (nothing installed).
+    fn start() -> bool {
+            let base = host::hooks::game_base();
+            let mut log = Log::open();
+            let mut hashes = Vec::with_capacity(hooks::ACTIONS);
+            for id in 0..hooks::ACTIONS {
+                // SAFETY: the hash table is static data in the mapped supported image.
+                hashes.push(unsafe { ((base + ACTION_HASH_TABLE) as *const u32).add(id).read_unaligned() });
+            }
+            let l = alloc::format!("START truekeys base={base:#x}");
+            log.line(&l);
+            if hashes[0x33] != host::hash::joaat("INPUT_ATTACK") {
+                log.line("WARNING: action table does not match the supported build (INPUT_ATTACK not at 0x33); not starting");
+                log.flush();
+                return false;
+            }
+            let mut notes = Vec::new();
+            let installed = hooks::install(base, host::hooks::game_size(), &mut notes);
+            let l = alloc::format!(
+                "HOOKS action values {}, pressed bit {}, pad {}",
+                if installed.rows { "on" } else { "OFF" },
+                if installed.digital { "on" } else { "OFF" },
+                if installed.pad { "on" } else { "off" }
+            );
+            log.line(&l);
+            for n in notes {
+                let l = alloc::format!("HOOKS {n}");
+                log.line(&l);
+            }
+            match hooks::install_lookup(base, host::hooks::game_size()) {
+                Ok(()) => {
+                    crate::LOOKUP_HOOKED.store(true, core::sync::atomic::Ordering::Release);
+                    log.line("WHEELMAP the weapon wheel's LB-only mappings are caught as the game walks them and rebound natively");
+                }
+                Err(e) => {
+                    let l = alloc::format!("WHEELMAP lookups not hooked (the wheel will not stay open on its key): {e}");
+                    log.line(&l);
+                }
+            }
+            match hooks::install_look(base, host::hooks::game_size()) {
+                Ok(()) => {
+                    crate::LOOK_HOOKED.store(true, core::sync::atomic::Ordering::Release);
+                    log.line("MOUSE native look: the mouse goes into the cameras' own look input (camera = native)");
+                }
+                Err(e) => {
+                    let l = alloc::format!("MOUSE native look not hooked ({e}): camera = native falls back to direct");
+                    log.line(&l);
+                }
+            }
+            let mut state = Controls {
+                log,
+                hashes,
+                cfg: Config::default(),
+                cfg_stamp: None,
+                cfg_check_at: 0,
+                keys: Vec::new(),
+                down: BTreeMap::new(),
+                presses: BTreeMap::new(),
+                learns: Vec::new(),
+                hist: BTreeMap::new(),
+                written: BTreeMap::new(),
+                snaps: Vec::new(),
+                learn_map: Vec::new(),
+                stamp_seen: BTreeMap::new(),
+                trace_last: BTreeMap::new(),
+                scanned: None,
+                rebound: BTreeMap::new(),
+                copied: BTreeMap::new(),
+                native_warned: alloc::collections::BTreeSet::new(),
+                kb_attached: false,
+                binds_dumped: false,
+                keybound: BTreeMap::new(),
+                keycombo: BTreeMap::new(),
+                axisbound: BTreeMap::new(),
+                lbmaps: Vec::new(),
+                lookup_seen: Vec::new(),
+                caught_wheel: false,
+                caught_focus: false,
+                mg_was: false,
+                mg_ptr: (0.0, 0.0),
+                kb_dev: 0xFF,
+                virt_down: Vec::new(),
+                key_taps: Vec::new(),
+                stamp_delta: None,
+                        learn_map_state: "",
+                taps: Vec::new(),
+                pad_taps: Vec::new(),
+                wheel_until: [0; 2],
+                wheel_queue: 0,
+                wheel_next: 0,
+                last: BTreeMap::new(),
+                state: "",
+                kind: 0,
+                enabled: true,
+                installed,
+                names: BTreeMap::new(),
+                cam_ok: false,
+                cam_pending: None,
+                stats: [0.0; 6],
+                stats_at: 0,
+                wheel_ptr: (0.0, 0.0),
+                wheel_was_open: false,
+                ids: Ids::default(),
+                diag_at: 0,
+                zoom: 1.0,
+                frame_driven: false,
+                frame_steps: 0,
+                last_frame_step: 0,
+                frame_report_at: 0,
+                cam_frame: None,
+                cam_target: (0.0, 0.0),
+                ticks: 0,
+                frames_at: 0,
+                diag_last: (0, 0, 0, 0),
+                diag_warned: false,
+                started_at: sys::now_ms(),
+            };
+            let raw = camera::resolve_raw_input();
+            let checked = camera::check(base);
+            state.cam_ok = checked && !raw.contains("not found");
+            let l = alloc::format!(
+                "MOUSE raw input: {raw}; camera functions {}",
+                if checked { "match the supported build" } else { "DIFFERENT (direct camera off)" }
+            );
+            state.log.line(&l);
+            let id = |s: &Controls, n: &str| s.action_id(n);
+            state.ids = Ids {
+                wheel: id(&state, "OPEN_WHEEL_MENU"),
+                look_lr: id(&state, "LOOK_LR"),
+                look_ud: id(&state, "LOOK_UD"),
+                wheel_x: [id(&state, "HUD_QUICK_SELECT_RIGHT_AXIS_X"), id(&state, "RADIAL_MENU_NAV_LR")],
+                wheel_y: [id(&state, "HUD_QUICK_SELECT_RIGHT_AXIS_Y"), id(&state, "RADIAL_MENU_NAV_UD")],
+            };
+            state.load_config(true);
+            state.cfg_check_at = sys::now_ms() + 1000;
+            state.log.flush();
+            // The per-frame step runs from the game's pad update when that hook is in (a timer
+            // tick came only 2-6 times a second, against 15-25 game frames).
+            state.frame_driven = state.installed.pad;
+            let l = alloc::format!(
+                "FRAME per-frame step from {}",
+                if state.frame_driven { "the game's pad update" } else { "nowhere (pad hooks missing)" }
+            );
+            state.log.line(&l);
+            state.log.flush();
+            let driven = state.frame_driven;
+            CONTROLS.set(Some(state));
+            if driven {
+                hooks::set_frame_hook(Some(on_frame));
+            }
+        true
+    }
+
+    // Started by the runtime; the slow work and the Shift+F10 toggle run from the per-frame step.
+    pub mod runtime {
+        use super::*;
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static SLOW_AT: AtomicU64 = AtomicU64::new(0);
+        static TOGGLE_HELD: AtomicBool = AtomicBool::new(false);
+
+        /// Starts the controls once (from a game thread, after the game's start-up code ran).
+        pub fn start() -> bool {
+            if STARTED.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+            super::start()
+        }
+
+        pub(super) fn frame(k: &mut Controls) {
+            let now = sys::now_ms();
+            // Shift+F10 turns the controls off and on.
+            let t = host::keys::read_game_keyboard();
+            let combo = (t.down(0xA0) || t.down(0xA1) || t.down(0x10)) && t.down(0x79);
+            if combo && !TOGGLE_HELD.swap(true, Ordering::Relaxed) {
+                k.enabled = !k.enabled;
+                let l = alloc::format!("TOGGLE {}", if k.enabled { "on" } else { "off" });
+                k.log.line(&l);
+            } else if !combo {
+                TOGGLE_HELD.store(false, Ordering::Relaxed);
+            }
+            if now >= SLOW_AT.load(Ordering::Relaxed) {
+                SLOW_AT.store(now + 250, Ordering::Relaxed);
+                slow_tick(host::game::gameplay_fov(), k);
+            }
+        }
+    }
+
+}

@@ -1,0 +1,13 @@
+# The runtime is a freestanding Windows DLL: no entry point, no default libraries, no imports
+# (Windows functions are found at run time), with relocations so the patcher can place it in
+# the game image. Unit tests run on the host: cargo test --target <host triple> -p truekeys-controls
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = [
+  "-C", "link-arg=/NOENTRY",
+  "-C", "link-arg=/NODEFAULTLIB",
+  "-C", "link-arg=/DYNAMICBASE",
+]
