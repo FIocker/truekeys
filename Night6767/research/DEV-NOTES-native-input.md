@@ -7,14 +7,14 @@
 
 ## 1. Architecture Overview
 
-This fork preserves FiveNine's upstream `truekeys` standalone DLL + patcher (`crates/{controls,host,runtime}`, `patcher/`, `tools/`) untouched, and adds Night6767's **host-side native KBM engine** under [`larp-native/`](../larp-native/):
+This fork preserves FiveNine's upstream `truekeys` standalone DLL + patcher (`crates/{controls,host,runtime}`, `patcher/`, `tools/`) untouched, and adds Night6767's **host-side native KBM engine** under [`Night6767/`](../larp-native/):
 
 | File | Role |
 |---|---|
-| `larp-native/src/native_input.rs` | Core host-side native KBM engine: control-system binding patcher, analog KBM source feeds (`0x9ab1bc0` / `0xa75a50`), camera look smoother & ramp-momentum fix, native `1–9` category weapon cycling + weapons-only scroll wheel (`0x5332f0` + `comp 0x26`), FWUI menu hover & hover-only LMB click gating, and F7/F8 diagnostics. |
-| `larp-native/src/native.rs` | Shared atomic state between the HLE layer (`larp-hle`) and `native_input.rs`: raw mouse deltas, menu scroll notches, capture state, look zoom scale. |
-| `larp-native/src/mapmouse.rs` | Native-only World Map mouse integration (ported from Darner / TrustNo1 GPL-3.0 and adapted by Night6767 to gate off `MapPad` when native input is active, while driving the game's own `0x23246d0` cursor, `0x22daac0` drag pan, `0x22daf20` cursor-pivot zoom, and emitting `take_native_click()` for `INPUT_MAP_MENU_ACCEPT`). |
-| `larp-native/config/native-bindings.ini` | Complete native bindings profile (on-foot, aiming, vehicles, boats, aircraft, parachute, hotwire WASD+Arrows, scope wheel zoom, map short-click waypoint, menu hover LMB & RMB back). |
+| `Night6767/src/native_input.rs` | Core host-side native KBM engine: control-system binding patcher, analog KBM source feeds (`0x9ab1bc0` / `0xa75a50`), camera look smoother & ramp-momentum fix, native `1–9` category weapon cycling + weapons-only scroll wheel (`0x5332f0` + `comp 0x26`), FWUI menu hover & hover-only LMB click gating, and F7/F8 diagnostics. |
+| `Night6767/src/native.rs` | Shared atomic state between the HLE layer (`larp-hle`) and `native_input.rs`: raw mouse deltas, menu scroll notches, capture state, look zoom scale. |
+| `Night6767/src/mapmouse.rs` | Native-only World Map mouse integration (ported from Darner / TrustNo1 GPL-3.0 and adapted by Night6767 to gate off `MapPad` when native input is active, while driving the game's own `0x23246d0` cursor, `0x22daac0` drag pan, `0x22daf20` cursor-pivot zoom, and emitting `take_native_click()` for `INPUT_MAP_MENU_ACCEPT`). |
+| `Night6767/config/native-bindings.ini` | Complete native bindings profile (on-foot, aiming, vehicles, boats, aircraft, parachute, hotwire WASD+Arrows, scope wheel zoom, map short-click waypoint, menu hover LMB & RMB back). |
 
 ---
 
@@ -76,7 +76,7 @@ All RVAs are relative to the loaded title image base (`0x140000000`). Always ver
 
 ## 3. How to Build Safe Live Probes (What Worked & Pitfalls Avoided)
 
-All probe source snippets are stored as `.txt` files in [`research/probes/`](probes/):
+All probe source snippets are stored as `.txt` files in [`Night6767/research/probes/`](probes/):
 
 1. **Always wrap memory reads in SEH / `ReadProcessMemory`:** Never dereference raw game pointers directly in Rust. Use `copy(addr, len)` + `hptr(addr)` (`0x1_0000..0x7FFF_FFFF_FFFF`) + `hobj(base, ptr)` (verifies vtable lies inside the loaded PE image).
 2. **Validate parent/list chains before calling game helpers:**
