@@ -5,3 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# Test builds only: every hook goes through a jump stub in the game image, as when the DLL is
+# loaded out of a call's reach (hook.rs reach).
+force-stubs = []

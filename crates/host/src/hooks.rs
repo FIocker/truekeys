@@ -58,6 +58,13 @@ pub enum HookStatus {
     AlreadyPatched,
 }
 
+/// Where a jump stub of [`crate::hook::reach`] at `at` goes (`jmp [rip+0]; dq to`), if it is one.
+unsafe fn stub_to(at: usize) -> Option<usize> {
+    let p = at as *const u8;
+    (p.read() == 0xFF && p.add(1).read() == 0x25 && ((at + 2) as *const u32).read_unaligned() == 0)
+        .then(|| ((at + 6) as *const u64).read_unaligned() as usize)
+}
+
 /// The target of the `opcode rel32` at `at`, if the opcode matches.
 unsafe fn branch_target(at: usize, opcode: u8) -> Option<usize> {
     if (at as *const u8).read() != opcode {
@@ -111,7 +118,7 @@ pub unsafe fn redirect_with_tail_jumps(base: usize, size: usize, calls: &[CallSi
         let at = base + site as usize;
         match branch_target(at, op) {
             Some(t) if t == base + original as usize => todo.push((at, to, op)),
-            Some(t) if t == to => already += 1,
+            Some(t) if t == to || stub_to(t) == Some(to) => already += 1,
             _ => {
                 return Err(format!(
                     "site {:#x} is not the stock {} to {:#x}",
@@ -125,12 +132,15 @@ pub unsafe fn redirect_with_tail_jumps(base: usize, size: usize, calls: &[CallSi
     if todo.is_empty() && already > 0 {
         return Ok(HookStatus::AlreadyPatched);
     }
-    for &(at, to, _) in &todo {
-        if i32::try_from(to as i64 - (at as i64 + 5)).is_err() {
-            return Err(format!("replacement {to:#x} out of reach of {at:#x}"));
+    // Out of a branch's reach (our DLL far from the game): through a jump stub in the game image.
+    let mut reached = alloc::vec::Vec::with_capacity(todo.len());
+    for &(at, to, op) in &todo {
+        match crate::hook::reach(base, at, to) {
+            Some(r) => reached.push((at, r, op)),
+            None => return Err(format!("replacement {to:#x} out of reach of {at:#x}, and no jump stub could be placed")),
         }
     }
-    for (at, to, op) in todo {
+    for (at, to, op) in reached {
         if !write_branch(at, to, op) {
             return Err(format!("could not write the branch at {at:#x}"));
         }

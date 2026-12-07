@@ -15,6 +15,8 @@ crate-type = ["cdylib"]
 # the host maps it like the game's other DLLs, its DllMain starts truekeys on the unmodified game
 # exe, and its exports go on to the original (renamed `amd_fidelityfx_loader_xbox_original.dll`).
 standin = []
+# Test builds only: every hook through a jump stub (truekeys-host force-stubs).
+force-stubs = ["truekeys-host/force-stubs"]
 
 [dependencies]
 truekeys-host = { path = "../host" }
