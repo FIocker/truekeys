@@ -192,26 +192,28 @@ different.
 **larp-amd 4.5.1**, apply the patch in [`patches/larp-amd-4.5.1.patch`](patches/larp-amd-4.5.1.patch)
 and rebuild larp:
 
-1. Get larp-amd's source at 4.5.1, download the patch and apply it. Download the file with the
-   command, don't copy it from the browser: a copied patch loses characters git needs.
+1. Get larp-amd's source and add truekeys' changes with the script
+   [`patches/larp-amd-truekeys.ps1`](patches/larp-amd-truekeys.ps1). It finds each spot by its
+   code, skips anything already added, and writes nothing if a spot can't be found:
 
-   Windows (PowerShell):
    ```powershell
    git clone https://github.com/iceboerg00/larp-amd
    cd larp-amd
+   Invoke-WebRequest https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-truekeys.ps1 -OutFile larp-amd-truekeys.ps1
+   powershell -ExecutionPolicy Bypass -File larp-amd-truekeys.ps1
+   ```
+   It lists each change as *added* or *already there*.
+
+   Or, with git on larp-amd 4.5.1 exactly, apply the same changes as a patch (Linux:
+   `curl -LO` instead of `Invoke-WebRequest`):
+   ```powershell
    git checkout v2026.12.06-amd-4.5.1
    Invoke-WebRequest https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-4.5.1.patch -OutFile larp-amd-4.5.1.patch
    git apply --ignore-whitespace larp-amd-4.5.1.patch
    ```
-   Linux:
-   ```sh
-   git clone https://github.com/iceboerg00/larp-amd
-   cd larp-amd
-   git checkout v2026.12.06-amd-4.5.1
-   curl -LO https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-4.5.1.patch
-   git apply --ignore-whitespace larp-amd-4.5.1.patch
-   ```
-   The patch adds:
+   Download the files with these commands; don't copy them from the browser.
+
+   Either way, larp gets:
    - `LARP_RETAIL_EXE`: run a patched copy as the original build;
    - `LARP_CONTROLS=native`: raw mouse for truekeys' camera, keys left to truekeys (only Enter,
      Backspace, Y and the arrows press the stand-in pad, for the screens before truekeys starts);
@@ -244,8 +246,9 @@ as `truekeys-larp.patch` by copying it; that copy breaks the same way.
 Or larp's source isn't a clean 4.5.1: a file was edited (by hand, or by an earlier attempt), or
 the checkout of the 4.5.1 tag didn't happen. `git apply` then names the first file that differs.
 
-**Fix.** Delete any copied patch file and download it with the command in step 1 of
-*The host stops at start-up*. Then reset larp's source to a clean 4.5.1 and apply again:
+**Fix.** Use the script in step 1 of *The host stops at start-up* instead: it doesn't need an
+exact version or a clean folder. To stay with the patch, delete any copied patch file, download
+it with the command in step 1, then reset larp's source to a clean 4.5.1 and apply again:
 ```powershell
 git reset --hard v2026.12.06-amd-4.5.1
 git apply --ignore-whitespace larp-amd-4.5.1.patch
@@ -349,7 +352,7 @@ assets/kenney     Kenney "Input Prompts" pictures used for controller buttons
 config/           default truekeys.ini
 docs/             the control map page (GitHub Pages) and the README images
 data/actions.tsv  the game's action table: index, name hash, name (where used)
-patches/          host patches (see Troubleshooting)
+patches/          larp-amd changes truekeys needs: a script and a git patch (see Troubleshooting)
 ```
 
 ## License
