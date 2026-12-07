@@ -54,7 +54,9 @@ The patcher writes next to `game.exe`:
 
 - `game_truekeys.exe`: your exe with the runtime linked in;
 - `input_icons_truekeys.gfx`: the keycap / button icon library;
-- `truekeys.ini`: the default bindings (only if there is none yet, so your edits stay).
+- `truekeys.ini`: the default bindings. If you already have one, it is upgraded instead: new
+  default bindings arrive and every line you changed, added or removed stays as you had it (the old
+  file is kept as `truekeys.ini.before-<n>`).
 
 Launch `game_truekeys.exe` from your host in place of `game.exe`.
 
@@ -329,6 +331,26 @@ that `input_icons_truekeys.gfx` is next to the patched exe. `truekeys.log` says
 
 </details>
 
+<details>
+<summary><b>A new control from an update does nothing (e.g. Q for the radio menu)</b></summary>
+
+&nbsp;
+
+**Cause.** Your `truekeys.ini` is from before the update. Patchers before this one kept an existing
+file as it was, so new default bindings never reached it.
+
+**Fix.** Run the patcher again; it upgrades your file and keeps your own changes. Without
+re-patching, upgrade only the bindings:
+
+```sh
+python3 patcher/ini_upgrade.py /path/to/game/truekeys.ini
+```
+
+It prints which of your changes it kept; `--dry-run` only shows that. The old file stays next to it
+as `truekeys.ini.before-<n>`.
+
+</details>
+
 ## How it works
 
 - **Patcher** (`patcher/truekeys_patch.py`): checks the exe's SHA-256, adds one section holding an entry
@@ -355,11 +377,11 @@ that `input_icons_truekeys.gfx` is next to the patched exe. `truekeys.log` says
 crates/host       Windows plumbing (no_std)
 crates/controls   the controls
 crates/runtime    the DLL the patcher links in (keycaps, start-up)
-patcher/          truekeys_patch.py
-tools/            build_icon_library.py
+patcher/          truekeys_patch.py, ini_upgrade.py (brings an old truekeys.ini up to date)
+tools/            build_icon_library.py, previous_defaults.py (config/previous from git)
 assets/keycaps    keycap and stick pictures (glyphs.bin = keycap order)
 assets/kenney     Kenney "Input Prompts" pictures used for controller buttons
-config/           default truekeys.ini
+config/           default truekeys.ini; previous/: every earlier default (for the upgrade)
 docs/             the control map page (GitHub Pages) and the README images
 data/actions.tsv  the game's action table: index, name hash, name (where used)
 patches/          larp-amd changes truekeys needs: a script and a git patch (see Troubleshooting)

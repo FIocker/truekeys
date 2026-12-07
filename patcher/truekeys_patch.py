@@ -6,8 +6,10 @@ The original is only read.
                 [--library <input_icons_truekeys.gfx>] [--bindings <truekeys.ini>]
 
 Writes <game>_truekeys.exe next to the original (or --out), and next to it the icon library
-(input_icons_truekeys.gfx, always replaced) and the default bindings (truekeys.ini, only when there
-is none yet, so the user's edits stay). Launch the _truekeys copy in place of the original.
+(input_icons_truekeys.gfx, always replaced) and the bindings: truekeys.ini, the default when there is
+none yet, else the user's file brought up to the new default with the user's changes kept
+(ini_upgrade.py; the old file is saved as truekeys.ini.before-<n>). Launch the _truekeys copy in
+place of the original.
 
 What it does (from Microsoft's public PE format documentation):
 1. Checks the original exe's SHA-256 (the one build the runtime's addresses are for).
@@ -23,6 +25,9 @@ The runtime DLL has no imports and no entry point (it finds Windows functions at
 nothing else in the exe changes.
 """
 import argparse, hashlib, os, shutil, struct, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ini_upgrade  # noqa: E402  (next to this file)
 
 SUPPORTED_SHA256 = 'e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993'  # the supported build
 SECTION_NAME = b'.tkeys'
@@ -177,6 +182,8 @@ def main():
     ap.add_argument('--runtime', default=find(('target', 'x86_64-pc-windows-msvc', 'release', 'truekeys_runtime.dll'), ('truekeys_runtime.dll',)))
     ap.add_argument('--library', default=find(('out', 'input_icons_truekeys.gfx'), ('input_icons_truekeys.gfx',)))
     ap.add_argument('--bindings', default=find(('config', 'truekeys.ini'), ('truekeys.ini',)))
+    ap.add_argument('--previous', default=find(('config', 'previous'), ('previous',)),
+                    help='earlier default bindings (to tell your changes from old defaults)')
     a = ap.parse_args()
     src = os.path.abspath(a.exe)
     game_dir = os.path.dirname(src)
@@ -256,7 +263,7 @@ def main():
         shutil.copyfile(a.bindings, ini)
         print(f'{ini}: default bindings written')
     else:
-        print(f'{ini}: kept (yours)')
+        ini_upgrade.upgrade(ini, open(a.bindings, encoding='utf-8').read(), a.previous)
 
 
 if __name__ == '__main__':

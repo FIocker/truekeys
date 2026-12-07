@@ -16,7 +16,9 @@ jobs:
           python-version: "3.12"
       - run: pip install pillow==11.3.0
       - name: Tests
-        run: cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime
+          python3 -m unittest discover -s patcher
       - name: Runtime
         run: cargo build --release
       - name: Icon library
@@ -25,7 +27,8 @@ jobs:
         run: |
           mkdir -p dist/truekeys/patcher
           cp target/x86_64-pc-windows-msvc/release/truekeys_runtime.dll out/input_icons_truekeys.gfx config/truekeys.ini dist/truekeys/
-          cp patcher/truekeys_patch.py dist/truekeys/patcher/
+          cp patcher/truekeys_patch.py patcher/ini_upgrade.py dist/truekeys/patcher/
+          cp -r config/previous dist/truekeys/previous
           cp README.md LICENSE THIRD-PARTY.md dist/truekeys/
           cp assets/kenney/License.txt dist/truekeys/Kenney-License.txt
       - uses: actions/upload-artifact@v4
