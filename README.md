@@ -192,13 +192,24 @@ different.
 **larp-amd 4.5.1**, apply the patch in [`patches/larp-amd-4.5.1.patch`](patches/larp-amd-4.5.1.patch)
 and rebuild larp:
 
-1. Get larp-amd's source at 4.5.1 and apply the patch:
+1. Get larp-amd's source at 4.5.1, download the patch and apply it. Download the file with the
+   command, don't copy it from the browser: a copied patch loses characters git needs.
+
+   Windows (PowerShell):
+   ```powershell
+   git clone https://github.com/iceboerg00/larp-amd
+   cd larp-amd
+   git checkout v2026.12.06-amd-4.5.1
+   Invoke-WebRequest https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-4.5.1.patch -OutFile larp-amd-4.5.1.patch
+   git apply --ignore-whitespace larp-amd-4.5.1.patch
+   ```
+   Linux:
    ```sh
    git clone https://github.com/iceboerg00/larp-amd
    cd larp-amd
    git checkout v2026.12.06-amd-4.5.1
    curl -LO https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-4.5.1.patch
-   git apply larp-amd-4.5.1.patch
+   git apply --ignore-whitespace larp-amd-4.5.1.patch
    ```
    The patch adds:
    - `LARP_RETAIL_EXE`: run a patched copy as the original build;
@@ -218,6 +229,22 @@ and rebuild larp:
 
 **Check.** larp's log shows `retail as … (LARP_RETAIL_EXE; run file …)` and the build's name
 instead of `build unknown`.
+
+</details>
+
+<details>
+<summary><b><code>git apply</code> says "corrupt patch" or "patch does not apply"</b></summary>
+
+&nbsp;
+
+**Cause.** The patch was copied from a web page or saved by an editor, which drops its last line
+break or changes its line endings. An earlier version of this page also asked to save the patch
+as `truekeys-larp.patch` by copying it; that copy breaks the same way.
+
+**Fix.** Delete the copied file, then download the patch and apply it with the commands under
+*The host stops at start-up* (step 1). Check that you're on larp-amd 4.5.1
+(`git checkout v2026.12.06-amd-4.5.1`): the patch is for that version only. If an earlier
+attempt half-applied, reset the source first with `git checkout -- .`.
 
 </details>
 

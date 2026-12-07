@@ -167,7 +167,7 @@ diff --git a/crates/larp-loader/src/prepare.rs b/crates/larp-loader/src/prepare.
 index b6b3868..ae6f368 100644
 --- a/crates/larp-loader/src/prepare.rs
 +++ b/crates/larp-loader/src/prepare.rs
-@@ -22,12 +22,16 @@ pub struct PreparedImage {
+@@ -22,11 +22,15 @@ pub struct PreparedImage {
      pub bytes: Vec<u8>,
      /// BLAKE3 of the original bytes: identifies the exact build.
      pub original_hash: blake3::Hash,
@@ -184,12 +184,10 @@ index b6b3868..ae6f368 100644
 +        format!("larp-image-{}.dll", &self.file_hash.to_hex()[..16])
      }
  }
- 
-@@ -110,6 +114,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
+@@ -110,5 +114,6 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
          info,
          bytes,
          original_hash: blake3::hash(original),
 +        file_hash: blake3::hash(original),
      })
  }
- 
