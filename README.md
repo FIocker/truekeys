@@ -1,5 +1,16 @@
 # truekeys
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/banner-dark.gif">
+    <img alt="The keyboard and mouse layout changing with the player's state: on foot, aiming, weapon wheel, car, aircraft, parachute, menus" src="docs/img/banner-light.gif" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://fivenine.github.io/truekeys/"><img src="docs/img/open-map.svg" alt="Open the interactive control map" height="56"></a>
+</p>
+
 Native keyboard & mouse controls for one console build of a game that PC hosts can run
 (`game.exe`, the supported build below). Each key sends the game's **own control actions** for
 the player's current state, on foot, in each kind of vehicle, in menus, instead of pretending to
@@ -60,28 +71,107 @@ Unit tests run on the build machine: `cargo test --target x86_64-unknown-linux-g
 
 ### Default controls
 
-| On foot | | In vehicles | | Menus | |
-|---|---|---|---|---|---|
-| W A S D | move | W / S | accelerate / brake | Enter, Space, LMB | accept |
-| Mouse | camera | A / D | steer | LCtrl, Esc, RMB | back |
-| LMB / RMB | attack / aim | Space | handbrake | Q / E | previous / next tab |
-| Space | jump | E | horn | R | option (map marker) |
-| LShift | sprint | H | headlights | W A S D, arrows | navigate |
-| LCtrl | crouch | LShift / LCtrl | lean forward / back | | |
-| F | enter / exit vehicle | Mouse wheel | weapon | | |
-| E | interact | **Helicopter / plane** | | | |
-| Q | cover | W / S | throttle | | |
-| R | reload, melee | A / D | rudder | | |
-| Tab (hold) | weapon wheel | Num8 / Num5, Up / Down | pitch | | |
-| G | quick throw | Num4 / Num6, Left / Right | roll | | |
-| CapsLock | focus mode | | | | |
-| N | phone | | | | |
-| M | map | | | | |
-| Esc, P | pause | | | | |
+Every layout is also on the [interactive control map](https://fivenine.github.io/truekeys/). Click a state to open its layout:
 
-In the weapon wheel the mouse moves the pointer, Q / E cycle the hovered slot, LMB equips, and
-the mouse wheel switches a worn item's style. In lockpick minigames W A S D is the left stick
-and the mouse the right stick.
+<details>
+<summary><b>On foot</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/foot-dark.png">
+  <img alt="On foot: keyboard and mouse bindings" src="docs/img/foot-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Aiming (right mouse held)</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/aim-dark.png">
+  <img alt="Aiming (right mouse held): keyboard and mouse bindings" src="docs/img/aim-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Weapon wheel (Tab held)</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/wheel-dark.png">
+  <img alt="Weapon wheel (Tab held): keyboard and mouse bindings" src="docs/img/wheel-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Car & motorbike</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/car-dark.png">
+  <img alt="Car & motorbike: keyboard and mouse bindings" src="docs/img/car-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Bicycle</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/bicycle-dark.png">
+  <img alt="Bicycle: keyboard and mouse bindings" src="docs/img/bicycle-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Boat</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/boat-dark.png">
+  <img alt="Boat: keyboard and mouse bindings" src="docs/img/boat-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Helicopter & plane</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/air-dark.png">
+  <img alt="Helicopter & plane: keyboard and mouse bindings" src="docs/img/air-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Parachute</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/parachute-dark.png">
+  <img alt="Parachute: keyboard and mouse bindings" src="docs/img/parachute-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Lockpicking minigames</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/lockpick-dark.png">
+  <img alt="Lockpicking minigames: keyboard and mouse bindings" src="docs/img/lockpick-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Menus & map</b></summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/menu-dark.png">
+  <img alt="Menus & map: keyboard and mouse bindings" src="docs/img/menu-light.png" width="100%">
+</picture>
+</p>
+</details>
 
 ## How it works
 
@@ -114,6 +204,7 @@ tools/            build_icon_library.py
 assets/keycaps    keycap and stick pictures (glyphs.bin = keycap order)
 assets/kenney     Kenney "Input Prompts" pictures used for controller buttons
 config/           default truekeys.ini
+docs/             the control map page (GitHub Pages) and the README images
 data/actions.tsv  the game's action table: index, name hash, name (where used)
 ```
 
