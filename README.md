@@ -241,10 +241,18 @@ instead of `build unknown`.
 break or changes its line endings. An earlier version of this page also asked to save the patch
 as `truekeys-larp.patch` by copying it; that copy breaks the same way.
 
-**Fix.** Delete the copied file, then download the patch and apply it with the commands under
-*The host stops at start-up* (step 1). Check that you're on larp-amd 4.5.1
-(`git checkout v2026.12.06-amd-4.5.1`): the patch is for that version only. If an earlier
-attempt half-applied, reset the source first with `git checkout -- .`.
+Or larp's source isn't a clean 4.5.1: a file was edited (by hand, or by an earlier attempt), or
+the checkout of the 4.5.1 tag didn't happen. `git apply` then names the first file that differs.
+
+**Fix.** Delete any copied patch file and download it with the command in step 1 of
+*The host stops at start-up*. Then reset larp's source to a clean 4.5.1 and apply again:
+```powershell
+git reset --hard v2026.12.06-amd-4.5.1
+git apply --ignore-whitespace larp-amd-4.5.1.patch
+```
+`git reset --hard` discards changes to larp's own files (the downloaded patch and build output
+stay). If it still fails, `git describe --tags --always` and `git status --short` show which
+version you're on and what's changed; include them when asking for help.
 
 </details>
 
