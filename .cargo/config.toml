@@ -6,8 +6,8 @@ target = "x86_64-pc-windows-msvc"
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+# /NOENTRY (or the stand-in's /ENTRY) comes from crates/runtime/build.rs.
 rustflags = [
-  "-C", "link-arg=/NOENTRY",
   "-C", "link-arg=/NODEFAULTLIB",
   "-C", "link-arg=/DYNAMICBASE",
 ]

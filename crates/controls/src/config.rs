@@ -134,6 +134,14 @@ pub struct Config {
     pub tap_ms: u64,
     pub wheel_ms: u64,
     pub wheel_gap_ms: u64,
+    /// `host_pad = ignore`: while the plug-in is on, the pad input the host gives the game (its
+    /// own keyboard / mouse to controller mapping, or a controller) is dropped, so keys act only
+    /// as truekeys.ini says. `keep`: the host's pad counts too.
+    pub host_pad_ignored: bool,
+    /// The world map: W A S D pan speed (screen pixels per second).
+    pub map_pan_speed: f32,
+    /// The world map's cursor: screen pixels per mouse count (at 1920 x 1080).
+    pub map_cursor_speed: f32,
     /// Actions the mod also writes into the game's own rows (write-side test).
     pub write_actions: Vec<String>,
     /// Action whose whole object is dumped 80 ms into every key press (SNAP lines).
@@ -162,7 +170,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, map_pan_speed: 600.0, map_cursor_speed: 1.0, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -496,6 +504,20 @@ impl Config {
             "tap_ms" => self.tap_ms = ms()?,
             "wheel_ms" => self.wheel_ms = ms()?,
             "wheel_gap_ms" => self.wheel_gap_ms = ms()?,
+            "map_pan_speed" | "map_cursor_speed" => {
+                let v = value.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| alloc::format!("{key}: expected a number above 0"))?;
+                match key {
+                    "map_pan_speed" => self.map_pan_speed = v,
+                    _ => self.map_cursor_speed = v,
+                }
+            }
+            "host_pad" => {
+                self.host_pad_ignored = match value.to_ascii_lowercase().as_str() {
+                    "ignore" | "off" => true,
+                    "keep" | "on" => false,
+                    _ => return Err(alloc::format!("host_pad: expected ignore or keep, not {value}")),
+                }
+            }
             "memscan_action" if value.is_empty() => self.memscan_action = None,
             "memscan_action" => self.memscan_action = Some(value.trim_start_matches("INPUT_").to_uppercase()),
             "keybind" => {

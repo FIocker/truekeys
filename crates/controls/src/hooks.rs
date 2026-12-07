@@ -431,6 +431,18 @@ pub fn set_suppress(mask: u32) {
 /// The mod is on: stand-in keys are dropped from the pad (checked live in the pad writer).
 static TAKE_KEYS: AtomicU32 = AtomicU32::new(0);
 
+/// The mod is on and `host_pad = ignore`: everything the host writes to the pad (buttons,
+/// triggers, sticks) is dropped; only the mod's own pad inputs count.
+static DROP_HOST_PAD: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_drop_host_pad(on: bool) {
+    DROP_HOST_PAD.store(on as u32, Ordering::Relaxed);
+}
+
+fn host_pad_dropped() -> bool {
+    DROP_HOST_PAD.load(Ordering::Relaxed) != 0
+}
+
 pub fn set_take_keys(on: bool) {
     TAKE_KEYS.store(on as u32, Ordering::Relaxed);
 }
@@ -466,7 +478,7 @@ unsafe extern "system" fn write_button(device: *mut u8, index: u32, raw: u32) {
     let suppressed = index < 32
         && (SUPPRESS.load(Ordering::Relaxed) & (1 << index) != 0
             || (raw != 0 && TAKE_KEYS.load(Ordering::Relaxed) != 0 && stand_in_down(index)));
-    let raw = if suppressed { 0 } else { raw };
+    let raw = if suppressed || host_pad_dropped() { 0 } else { raw };
     let w: unsafe extern "system" fn(*mut u8, u32, u32) = core::mem::transmute(base + WRITE_BUTTON as usize);
     w(device, index, if held { 1 } else { raw });
 }
@@ -474,6 +486,7 @@ unsafe extern "system" fn write_button(device: *mut u8, index: u32, raw: u32) {
 unsafe fn trigger(device: *mut u8, axis: u32, raw: f32, dz: f32, limit: f32, add: f32) {
     let base = BASE.load(Ordering::Relaxed);
     let w: unsafe extern "system" fn(*mut u8, u32, f32, f32, f32) = core::mem::transmute(base + WRITE_TRIGGER as usize);
+    let raw = if host_pad_dropped() { 0.0 } else { raw };
     w(device, axis, if add > raw { add } else { raw }, dz, limit);
 }
 
@@ -487,7 +500,13 @@ unsafe extern "system" fn write_right_trigger(device: *mut u8, axis: u32, raw: f
 
 unsafe extern "system" fn write_left_stick(device: *mut u8, x: f32, y: f32) {
     let base = BASE.load(Ordering::Relaxed);
-    let (x, y) = if STICK.load(Ordering::Relaxed) != 0 { (f(&LX), f(&LY)) } else { (x, y) };
+    let (x, y) = if STICK.load(Ordering::Relaxed) != 0 {
+        (f(&LX), f(&LY))
+    } else if host_pad_dropped() {
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    };
     let w: unsafe extern "system" fn(*mut u8, f32, f32) = core::mem::transmute(base + WRITE_LEFT_STICK as usize);
     w(device, x, y);
 }
@@ -523,7 +542,13 @@ unsafe extern "system" fn write_right_stick(device: *mut u8, x: f32, y: f32) {
         f();
     }
     let base = BASE.load(Ordering::Relaxed);
-    let (x, y) = if RSTICK.load(Ordering::Relaxed) != 0 { (f(&RX), f(&RY)) } else { (x, y) };
+    let (x, y) = if RSTICK.load(Ordering::Relaxed) != 0 {
+        (f(&RX), f(&RY))
+    } else if host_pad_dropped() {
+        (0.0, 0.0)
+    } else {
+        (x, y)
+    };
     let w: unsafe extern "system" fn(*mut u8, f32, f32) = core::mem::transmute(base + WRITE_RIGHT_STICK as usize);
     w(device, x, y);
 }
@@ -637,6 +662,16 @@ pub unsafe fn action_state_in(base: usize, pad_rva: usize, id: usize) -> Option<
 }
 
 // --- Mapper per-source lookups (srclookup.rs: the wheel's LB-only mappings) ---------------------------------
+
+/// The world map's camera fetch (worldmap.rs), if the map's functions are the supported build's.
+pub fn install_map(base: usize, size: usize) -> Result<(), String> {
+    if !crate::worldmap::functions_match(base, size) {
+        return Err(String::from("the map's functions are not the supported build's"));
+    }
+    crate::worldmap::set_base(base);
+    // SAFETY: the site is checked byte for byte against its stock `call rel32` first.
+    unsafe { status(redirect_with_tail_jumps(base, size, &crate::worldmap::sites(), &[])) }
+}
 
 pub fn install_lookup(base: usize, size: usize) -> Result<(), String> {
     crate::srclookup::set_base(base);

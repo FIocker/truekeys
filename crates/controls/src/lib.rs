@@ -26,6 +26,7 @@ mod config;
 mod hooks;
 #[cfg(not(test))]
 mod srclookup;
+mod worldmap;
 /// The native mouse look's call sites are redirected (camera.rs).
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -247,6 +248,13 @@ mod game {
         /// Keys whose `toggle:` targets are on (the key, those targets), until pressed again or
         /// the state changes.
         toggled: Vec<(u16, Vec<Target>)>,
+        /// The world map (worldmap.rs): open last tick, when the last pan step was, the left
+        /// button held on it, how far the mouse moved since (counts), whether that is a drag.
+        map_open: bool,
+        map_step_ms: u64,
+        map_button: bool,
+        map_moved: i32,
+        map_dragging: bool,
         native_warned: alloc::collections::BTreeSet<usize>,
         copied: BTreeMap<usize, (usize, [u32; 4])>,
         /// Rebound actions: id -> (address of the binding source, original value).
@@ -285,6 +293,8 @@ mod game {
         kind: u8,
         enabled: bool,
         installed: hooks::Installed,
+        /// The world map's hook is in (worldmap.rs).
+        installed_map: bool,
         names: BTreeMap<usize, String>,
         /// Mouse: camera functions checked and raw input found.
         cam_ok: bool,
@@ -1272,6 +1282,11 @@ mod game {
                 config::WHEEL_UP => now < k.wheel_until[0],
                 config::WHEEL_DOWN => now < k.wheel_until[1],
                 c if config::is_mouse_button(c) => focus.is_some() && host::os::async_key_down(i32::from(c)),
+                // Extended keys: also as the OS has them (some hosts give the game their scan codes
+                // without the 0xE0, so the game's table has them as numpad keys).
+                c @ (0x21..=0x28 | 0x2D | 0x2E) => {
+                    table.0[usize::from(c)] & KEY_DOWN != 0 || (focus.is_some() && host::os::async_key_down(i32::from(c)))
+                }
                 c => table.0[usize::from(c)] & KEY_DOWN != 0,
             };
             if down {
@@ -1296,6 +1311,48 @@ mod game {
         if !k.enabled {
             k.toggled.clear();
         }
+        // The world map (worldmap.rs): W A S D pan it, the wheel zooms it, a left-button drag pans
+        // it; a left click without a drag does what [menu] says (accept: a waypoint).
+        let on_map = k.enabled && state == "menu" && k.installed_map && crate::worldmap::open(now, 300);
+        let mut map_click: Option<u16> = None;
+        if on_map && !k.map_open {
+            crate::worldmap::reset_cursor();
+            k.log.line("MAP open: the mouse moves the map's cursor, a left drag pans, the wheel zooms");
+        }
+        if on_map {
+            let dt = if k.map_open { now.saturating_sub(k.map_step_ms).min(100) } else { 0 };
+            k.map_step_ms = now;
+            let key = |c: u8| held.contains(&u16::from(c));
+            let (x, y) = (i32::from(key(b'D')) - i32::from(key(b'A')), i32::from(key(b'S')) - i32::from(key(b'W')));
+            if (x, y) != (0, 0) && dt > 0 {
+                let step = k.cfg.map_pan_speed * dt as f32 / 1000.0;
+                crate::worldmap::pan(x as f32 * step, y as f32 * step);
+            }
+            for (code, notch) in [(config::WHEEL_UP, 1), (config::WHEEL_DOWN, -1)] {
+                if held.contains(&code) && !k.down.get(&code).copied().unwrap_or(false) {
+                    crate::worldmap::zoom(notch);
+                }
+            }
+            let button = held.contains(&0x01);
+            if button && !k.map_button {
+                k.map_moved = 0;
+                k.map_dragging = false;
+            }
+            if !button && k.map_button {
+                // Released: a click if it didn't drag; either way the drag is over.
+                if !k.map_dragging {
+                    map_click = Some(0x01);
+                }
+                k.map_dragging = false;
+            }
+            k.map_button = button;
+            held.retain(|&c| c != 0x01);
+        } else if k.map_open {
+            crate::worldmap::clear();
+            k.map_button = false;
+            k.map_dragging = false;
+        }
+        k.map_open = on_map;
         let aim = k.cfg.aim_key.is_some_and(|a| held.contains(&a));
         let mut chain = k.cfg.chain(state, aim);
         // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
@@ -1423,6 +1480,16 @@ mod game {
                 }
             }
         }
+        if let Some(code) = map_click {
+            // The left click on the map, on release (no drag): its [menu] keys as a tap.
+            if let Some(targets) = k.cfg.lookup(&chain, code) {
+                for t in targets {
+                    if let What::Key(c) = t.what {
+                        k.key_taps.push((c, now, now + k.cfg.tap_ms));
+                    }
+                }
+            }
+        }
         let wheel_held = buttons & (1 << 2) != 0 || wheel_key;
         k.taps.retain(|&(_, _, _, until)| now < until);
         k.pad_taps.retain(|&(_, _, until)| now < until);
@@ -1431,6 +1498,16 @@ mod game {
             virt.extend(k.key_taps.iter().filter(|&&(_, on, _)| now >= on).map(|&(c, _, _)| c));
             // Native mouse buttons: the game's keyboard device doesn't see them, so the mod
             // presses their codes for it.
+            // Extended keys (arrows, Page Up / Down, Home, End, Insert, Delete) with a native
+            // binding: pressed in the game's queue too. Some hosts give the game their scan codes
+            // without the 0xE0 (Wine's MapVirtualKeyW), so the game reads them as numpad keys;
+            // where the host's code is right this is the same key down twice, which changes
+            // nothing.
+            for &c in &held {
+                if matches!(c, 0x21..=0x28 | 0x2D | 0x2E) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) {
+                    virt.push(c);
+                }
+            }
             // Not while a layer that is on binds the button itself (the radio menu's clicks don't
             // also shoot or aim).
             let layer_binds = |c: u16| layers.iter().any(|n| k.cfg.binds_in(n, c));
@@ -1538,6 +1615,24 @@ mod game {
         } else {
             camera::NATIVE_ON.store(false, Ordering::Release);
             let (mdx, mdy) = camera::take();
+            if on_map && (mdx, mdy) != (0, 0) {
+                // The map's cursor follows the mouse (counts as pixels of a 1920 x 1080 screen); past a
+                // few counts with the left button held it drags the map point under it along.
+                if k.map_button {
+                    k.map_moved = k.map_moved.saturating_add(mdx.abs() + mdy.abs());
+                    if k.map_moved > 6 && !k.map_dragging {
+                        k.map_dragging = true;
+                        k.log.line("MAP drag: the map point under the cursor goes with it");
+                    }
+                }
+                let s = k.cfg.map_cursor_speed;
+                let (dx, dy) = (mdx as f32 * s / 1920.0, mdy as f32 * s / 1080.0);
+                if k.map_dragging {
+                    crate::worldmap::drag_cursor(dx, dy);
+                } else {
+                    crate::worldmap::move_cursor(dx, dy);
+                }
+            }
             if live {
                 let mut cfg_mouse = k.cfg.mouse;
                 if cfg_mouse.camera == CameraMode::Native {
@@ -1843,6 +1938,7 @@ mod game {
             }
             hooks::set_suppress(mask);
             hooks::set_take_keys(k.enabled);
+            hooks::set_drop_host_pad(k.enabled && k.cfg.host_pad_ignored);
         }
         k.last = next_last;
 
@@ -2100,6 +2196,17 @@ mod game {
                     log.line(&l);
                 }
             }
+            let installed_map = match hooks::install_map(base, host::hooks::game_size()) {
+                Ok(()) => {
+                    log.line("MAP W A S D and a left-button drag pan the world map, the wheel zooms it (the map's own camera)");
+                    true
+                }
+                Err(e) => {
+                    let l = alloc::format!("MAP not hooked: {e}");
+                    log.line(&l);
+                    false
+                }
+            };
             match hooks::install_look(base, host::hooks::game_size()) {
                 Ok(()) => {
                     crate::LOOK_HOOKED.store(true, core::sync::atomic::Ordering::Release);
@@ -2143,6 +2250,11 @@ mod game {
                 virt_down: Vec::new(),
                 key_taps: Vec::new(),
                 toggled: Vec::new(),
+                map_open: false,
+                map_step_ms: 0,
+                map_button: false,
+                map_moved: 0,
+                map_dragging: false,
                 stamp_delta: None,
                         learn_map_state: "",
                 taps: Vec::new(),
@@ -2155,6 +2267,7 @@ mod game {
                 kind: 0,
                 enabled: true,
                 installed,
+                installed_map,
                 names: BTreeMap::new(),
                 cam_ok: false,
                 cam_pending: None,
