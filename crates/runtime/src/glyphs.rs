@@ -40,6 +40,12 @@ const ICON_SOURCE_SLOT: u32 = 0x062F_3370;
 const HINT_PRE_UPDATE: u32 = 0x0059_1980;
 const HINT_PRE_UPDATE_CALL: u32 = 0x058C_95A6;
 const UI_MARK_DIRTY: u32 = 0x0076_C100;
+/// The game's "controller input -> button icon" (0x141B4E7C0: input id in ecx, two flags in dl / r8b;
+/// the icon number from the table at 0x14619D150, or -1). Its only callers are the two calls in
+/// the icon-list builder 0x141B4E590, which appends that icon to a prompt's list; some prompts
+/// (a hold ring) are drawn from that list with no other icon hook in between.
+const BUTTON_ICON: u32 = 0x01B4_E7C0;
+const BUTTON_ICON_CALLS: [u32; 2] = [0x01B4_E61F, 0x01B4_E791];
 
 /// Prompt tokens that aren't one action (input groups), with the library icon they get when the
 /// game finds none (tools/build_icon_library.py EXTRA):
@@ -50,6 +56,8 @@ const GROUP_ICONS: &[(&str, u32)] = &[("INPUTHC_0x11e33690", SCROLL_ICON)];
 const SCROLL_ICON: u32 = 2000;
 /// The right button held + the wheel (EXTRA 2001).
 const RIGHT_SCROLL_ICON: u32 = 2001;
+/// W held + the wheel (EXTRA 2002): the throttle level's key.
+const W_SCROLL_ICON: u32 = 2002;
 /// (action a prompt asks for, the action the ini binds for that input in a layer).
 const SAME_INPUT: &[(&str, &str)] = &[("GAME_MENU_RIGHT_AXIS_Y", "HUD_QUICK_SELECT_RIGHT_AXIS_Y")];
 
@@ -282,13 +290,15 @@ pub unsafe fn install(base: usize) {
     let c = ICON_RESOLVE_CALLS.iter().all(|&at| hook::redirect(base, at, ICON_RESOLVE, icon_resolve as *const () as usize));
     let d = swap_slot(base, base + ICON_SOURCE as usize, icon_source as *const () as usize);
     let e = hook::redirect(base, HINT_PRE_UPDATE_CALL, HINT_PRE_UPDATE, hint_pre_update as *const () as usize);
+    let f = BUTTON_ICON_CALLS.iter().all(|&at| hook::redirect(base, at, BUTTON_ICON, button_icon as *const () as usize));
     log::line(format_args!(
-        "hooks: UI file lookup {}, prompt icons {}, token resolver {}, icon source {}, hint update {}",
+        "hooks: UI file lookup {}, prompt icons {}, token resolver {}, icon source {}, hint update {}, button icons {}",
         ok(a),
         ok(b),
         ok(c),
         ok(d),
-        ok(e)
+        ok(e),
+        ok(f)
     ));
 }
 
@@ -372,7 +382,9 @@ fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
     if let Some(&c) = st.caps.get(&(String::from(action), state)) {
         return c;
     }
-    let key = icons::key_for_action(&st.cfg, state, action);
+    // A key for the action in this state; else in any state (a minigame can take the player's
+    // controls while its prompt is up: the rev ring asks for the car's accelerate in "foot").
+    let key = icons::key_for_action(&st.cfg, state, action).or_else(|| icons::key_for_action_anywhere(&st.cfg, action));
     let cap = key.and_then(|k| st.keycaps.iter().position(|&c| c == k)).map(|i| icons::KEYCAP_BASE + i as u32);
     if st.caps.len() > 2000 {
         st.caps.clear();
@@ -432,7 +444,63 @@ unsafe extern "system" fn icon_resolve(this: usize, token: *const u8, list: *mut
             list.write(id);
             r
         }
+        // Several icons that are all the same button (a hold prompt's ring draws them): each one
+        // becomes the keycap. Different buttons (a combo) stay as the game has them.
+        Some(id) if count > 1 => {
+            let ids: Vec<u32> = (0..count).map(|i| list.add(i).read()).collect();
+            let same = ids.iter().all(|&i| i == ids[0]);
+            log_once(&alloc::format!("resolver {text} {count}"), format_args!("keycaps: token {text} ({action}): {count} icons {ids:?}{}", if same { alloc::format!(" -> {id} each") } else { String::from(", different buttons: left as they are") }));
+            if same {
+                for i in 0..count {
+                    list.add(i).write(id);
+                }
+            }
+            r
+        }
         _ => r,
+    }
+}
+
+/// The builder's "controller input -> button icon": the game's icon, then the keycap the current
+/// state's map gives that button (as the prompt lists get), so a list built here shows keys too.
+unsafe extern "system" fn button_icon(input: u32, a: u8, b: u8) -> i32 {
+    let base = game_base();
+    let orig: unsafe extern "system" fn(u32, u8, u8) -> i32 = core::mem::transmute(base + BUTTON_ICON as usize);
+    let id = orig(input, a, b);
+    if id < 0 {
+        return id;
+    }
+    let Some(guard) = STATE.try_lock() else { return id };
+    let Some(st) = guard.as_ref() else { return id };
+    if st.url.is_none() {
+        return id;
+    }
+    let Some(&(_, mut to)) = st.map.iter().find(|(from, _)| *from == id as u32) else { return id };
+    let state = st.state;
+    // The throttle key (W, whose wheel sets the level): "W + wheel" on the prompts built here (the
+    // revving ring).
+    let key = to.checked_sub(icons::KEYCAP_BASE).and_then(|i| st.keycaps.get(i as usize).copied());
+    if key == Some(0x57) && icons::wheel_level_key(&st.cfg, state) == Some(0x57) {
+        to = W_SCROLL_ICON;
+        truekeys_controls::runtime::note_rev_prompt();
+    }
+    drop(guard);
+    // How often prompts are built here (once, or every frame while shown): the first calls, timed.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) < 60 {
+        log::line(format_args!("keycaps: button list {id} (input {input:#x}) in {state} -> {to}"));
+    }
+    log_once(&alloc::format!("button {state} {id}"), format_args!("keycaps: button icon {id} (input {input:#x}) in {state} -> {to}"));
+    to as i32
+}
+
+/// Logs a line once per `key` (a handful of rare cases).
+fn log_once(key: &str, line: core::fmt::Arguments) {
+    static SEEN: Lock<Vec<String>> = Lock::new(Vec::new());
+    let Some(mut seen) = SEEN.try_lock() else { return };
+    if seen.len() < 200 && !seen.iter().any(|k| k == key) {
+        seen.push(String::from(key));
+        log::line(line);
     }
 }
 
@@ -443,11 +511,14 @@ unsafe extern "system" fn icon_source(this: usize, name: *const u8, len: usize, 
     let base = game_base();
     let orig: IconSource = core::mem::transmute(base + ICON_SOURCE as usize);
     let n = orig(this, name, len, list, a, b, c, d, e, f, g);
-    if n > 0 || name.is_null() || list.is_null() {
+    if name.is_null() || list.is_null() {
         return n;
     }
     let text = c_text(name, 96);
     let Some(action) = token_action(&text) else {
+        if n > 0 {
+            return n;
+        }
         if let Some(id) = group_icon(&text) {
             list.write(id);
             list.cast::<u8>().add(0x18).cast::<u32>().write(1);
@@ -467,6 +538,12 @@ unsafe extern "system" fn icon_source(this: usize, name: *const u8, len: usize, 
         keycap_for(st, &action, &text)
     };
     let Some(id) = cap else { return n };
+    // The game found its own icons (a controller button): the keycap instead. Before, only an
+    // empty result was filled, so a hold prompt's ring kept the controller's button.
+    if n > 0 {
+        let ids: Vec<u32> = (0..(n as usize).min(6)).map(|i| list.add(i).read()).collect();
+        log_once(&alloc::format!("source {text}"), format_args!("keycaps: icon source {text} ({action}): the game's icons {ids:?} -> {id}"));
+    }
     list.write(id);
     list.cast::<u8>().add(0x18).cast::<u32>().write(1);
     list.cast::<u8>().add(0x1C).cast::<u32>().write(5);

@@ -255,6 +255,14 @@ mod game {
         map_button: bool,
         map_moved: i32,
         map_dragging: bool,
+        /// The throttle level (`*level` values, config::LEVEL): 1 to begin with; when a key using it
+        /// was last held.
+        throttle: f32,
+        throttle_used_ms: u64,
+        /// A rev prompt is up (the ring asking for the throttle key + wheel): the level layer is on
+        /// without its key; when it or the throttle was last active.
+        rev_mode: bool,
+        rev_active_ms: u64,
         /// `log_reads`: the actions read lately (by id), when they were last compared.
         reads_seen: Vec<bool>,
         reads_check_at: u64,
@@ -1411,6 +1419,29 @@ mod game {
                 }
             }
         }
+        // A rev prompt (glyphs.rs saw the ring ask for the throttle key + wheel): the wheel sets the
+        // level on its own while it's up; W only applies it. Over 3 s after the last sign of it (the
+        // ring, W, the wheel) or out of the vehicle: the wheel is the weapons' again, level 100%.
+        let ring = runtime::rev_prompt_ms();
+        if in_vehicle && ring != 0 && now.saturating_sub(ring) <= 800 {
+            if !k.rev_mode {
+                k.rev_mode = true;
+                k.log.line("THROTTLE rev prompt: the wheel sets the level, W applies it");
+            }
+            k.rev_active_ms = k.rev_active_ms.max(ring.min(now));
+        }
+        if k.rev_mode && (!in_vehicle || now.saturating_sub(k.rev_active_ms) > 3000) {
+            k.rev_mode = false;
+            k.throttle = 1.0;
+            k.log.line("THROTTLE rev prompt over: level 100%, the wheel is the weapons' again");
+        }
+        if k.rev_mode {
+            if let Some(n) = k.cfg.level_layer() {
+                if !layers.iter().any(|l| l == n) {
+                    layers.push(String::from(n));
+                }
+            }
+        }
         for n in &layers {
             chain = k.cfg.with_layer(chain, n);
         }
@@ -1465,6 +1496,11 @@ mod game {
             }
         };
         let enabled = k.enabled;
+        // `*level` values: the throttle level (config::LEVEL).
+        let throttle = k.throttle;
+        let level = |v: f32| if v == config::LEVEL { throttle } else { v };
+        let mut level_used = false;
+        let mut level_step = 0.0f32;
         let mut new_presses: Vec<(u16, Vec<Target>)> = Vec::new();
         // Keys the mod presses in the game's input queue this tick.
         let mut virt: Vec<u16> = Vec::new();
@@ -1495,8 +1531,12 @@ mod game {
                         (from, to) => (now + u64::from(from), now + u64::from(to)),
                     };
                     match (&t.what, t.tap) {
-                        (What::Action(_, Some(id), v), false) => *values.entry(*id).or_insert(0.0) += *v,
-                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, *v, on, off)),
+                        (What::Action(_, Some(id), v), false) => {
+                            level_used |= *v == config::LEVEL;
+                            *values.entry(*id).or_insert(0.0) += level(*v);
+                        }
+                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, level(*v), on, off)),
+                        (What::Level(d), _) if pressed => level_step += *d,
                         (What::Pad(p), false) => pad(*p, &mut buttons, &mut lt, &mut rt, &mut stick),
                         (What::Pad(p), true) if pressed => k.pad_taps.push((*p, on, off)),
                         (What::Key(c), false) => virt.push(*c),
@@ -1510,7 +1550,10 @@ mod game {
             for (_, ts) in &k.toggled {
                 for t in ts {
                     match &t.what {
-                        What::Action(_, Some(id), v) => *values.entry(*id).or_insert(0.0) += *v,
+                        What::Action(_, Some(id), v) => {
+                            level_used |= *v == config::LEVEL;
+                            *values.entry(*id).or_insert(0.0) += level(*v);
+                        }
                         What::Pad(p) => pad(*p, &mut buttons, &mut lt, &mut rt, &mut stick),
                         What::Key(c) => virt.push(*c),
                         _ => {}
@@ -1527,6 +1570,22 @@ mod game {
                     }
                 }
             }
+        }
+        // The throttle level: steps from `level:` presses (this tick's value already went out; the
+        // next tick has the new level), back to 1 after throttle_reset_ms without a key using it.
+        if level_step != 0.0 {
+            // Whole percents (no f32::round without std): +0.5 and truncate, then 5..100.
+            let pct = (((k.throttle + level_step) * 100.0 + 0.5) as i32).clamp(5, 100);
+            k.throttle = pct as f32 / 100.0;
+            let l = alloc::format!("THROTTLE {pct}%");
+            k.log.line(&l);
+        }
+        if level_used || level_step != 0.0 {
+            k.throttle_used_ms = now;
+            k.rev_active_ms = now;
+        } else if !k.rev_mode && k.throttle != 1.0 && now.saturating_sub(k.throttle_used_ms) > k.cfg.throttle_reset_ms {
+            k.throttle = 1.0;
+            k.log.line("THROTTLE back to 100%");
         }
         let wheel_held = buttons & (1 << 2) != 0 || wheel_key;
         k.taps.retain(|&(_, _, _, until)| now < until);
@@ -2128,11 +2187,13 @@ mod game {
                 .iter()
                 .map(|t| {
                     let w = match &t.what {
+                        What::Action(n, _, v) if *v == config::LEVEL => alloc::format!("{n}*level"),
                         What::Action(n, _, v) if *v != 1.0 => alloc::format!("{n}*{v}"),
                         What::Action(n, _, _) => n.clone(),
                         What::Pad(p) => alloc::format!("pad:{}", config::pad_name(*p)),
                         What::Key(c) => alloc::format!("key:{}", config::key_name(*c)),
                         What::Layer(n) => alloc::format!("layer:{n}"),
+                        What::Level(d) => alloc::format!("level:{d:+}"),
                     };
                     if t.tap { alloc::format!("tap:{w}") } else if t.toggle { alloc::format!("toggle:{w}") } else { w }
                 })
@@ -2153,7 +2214,7 @@ mod game {
                     }
                     What::Action(n, None, _) => names_unbound.push(alloc::format!("{n}?")),
                     What::Pad(_) | What::Key(_) => pads += 1,
-                    What::Layer(_) => {}
+                    What::Layer(_) | What::Level(_) => {}
                 }
             }
             k.presses.insert(code, Press { at: now, state, actions, unbound: names_unbound, pads });
@@ -2293,6 +2354,10 @@ mod game {
                 map_button: false,
                 map_moved: 0,
                 map_dragging: false,
+                throttle: 1.0,
+                throttle_used_ms: 0,
+                rev_mode: false,
+                rev_active_ms: 0,
                 reads_seen: Vec::new(),
                 reads_check_at: 0,
                 stamp_delta: None,
@@ -2385,6 +2450,17 @@ mod game {
             for (i, slot) in LAYERS.iter().enumerate() {
                 slot.store(names.get(i).map_or(0, |n| name_hash(n)), Ordering::Relaxed);
             }
+        }
+
+        /// When a rev prompt (the throttle key + wheel ring) was last built (glyphs.rs), in ms.
+        static REV_PROMPT_MS: AtomicU64 = AtomicU64::new(0);
+
+        pub fn note_rev_prompt() {
+            REV_PROMPT_MS.store(host::win::now_ms().max(1), Ordering::Relaxed);
+        }
+
+        pub(crate) fn rev_prompt_ms() -> u64 {
+            REV_PROMPT_MS.load(Ordering::Relaxed)
         }
 
         /// Whether the `layer:` section `name` is on (e.g. "radio": the vehicle / radio menu).

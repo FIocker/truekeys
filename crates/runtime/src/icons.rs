@@ -223,6 +223,34 @@ pub fn nested_layer_key_for_action(cfg: &Config, layers: &[&str], action: &str) 
     })
 }
 
+/// The key that, held in `state`, opens a layer where the wheel steps the throttle level
+/// (`W = ... layer:throttle`, `[throttle] WheelUp = level:+0.05`): its prompts show "key + wheel".
+pub fn wheel_level_key(cfg: &Config, state: &str) -> Option<u16> {
+    let chain = cfg.chain(state, false);
+    let keys = deciding(cfg, &chain);
+    keys.iter().find_map(|&(code, si, bi)| {
+        cfg.sections[si].binds[bi].1.iter().find_map(|t| match &t.what {
+            What::Layer(name) if !t.toggle => {
+                let layer = cfg.sections.iter().find(|s| &s.name == name)?;
+                layer
+                    .binds
+                    .iter()
+                    .any(|(k, ts)| (*k == crate::config::WHEEL_UP || *k == crate::config::WHEEL_DOWN) && ts.iter().any(|t| matches!(t.what, What::Level(_))))
+                    .then_some(code)
+            }
+            _ => None,
+        })
+    })
+}
+
+/// The key for `action` in the first state that has one (vehicles first, then on foot, then the
+/// rest): for a prompt whose action the current state doesn't bind.
+pub fn key_for_action_anywhere(cfg: &Config, action: &str) -> Option<u16> {
+    ["car", "vehicle", "motorbike", "boat", "heli", "plane", "bicycle", "foot", "passenger", "menu"]
+        .iter()
+        .find_map(|state| key_for_action(cfg, state, action))
+}
+
 /// (Xbox icon number, keycap icon number) for every button with a key in `state`.
 /// `keycaps` lists the key code of keycap i (glyphs.bin order).
 pub fn icon_map(cfg: &Config, state: &str, keycaps: &[u16]) -> Vec<(u32, u32)> {
@@ -281,5 +309,19 @@ mod tests {
         assert_eq!(layer_key_for_action(&c, &on, "HUD_QUICK_SELECT_AUDIO_SELECTION_NEXT"), Some(crate::config::WHEEL_DOWN));
         assert_eq!(nested_layer_key_for_action(&c, &on, "HUD_QUICK_SELECT_RIGHT_AXIS_Y"), Some((0x02, crate::config::WHEEL_DOWN)));
         assert_eq!(nested_layer_key_for_action(&c, &[], "HUD_QUICK_SELECT_RIGHT_AXIS_Y"), None);
+    }
+
+    #[test]
+    fn a_vehicle_action_has_its_key_from_another_state() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert_eq!(key_for_action(&c, "foot", "VEH_ACCELERATE"), None);
+        assert_eq!(key_for_action_anywhere(&c, "VEH_ACCELERATE"), Some(0x57));
+    }
+
+    #[test]
+    fn the_throttle_key_is_w_in_a_car() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        assert_eq!(wheel_level_key(&c, "car"), Some(0x57));
+        assert_eq!(wheel_level_key(&c, "foot"), None);
     }
 }

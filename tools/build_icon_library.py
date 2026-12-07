@@ -51,6 +51,7 @@ STICKS = [12, 13, 14, 15, 17, 18, 19, 20, 58, 21, 22, 23, 24, 26, 27, 28, 29, 59
 EXTRA = {
     2000: 'mouse_scroll_vertical',   # the scroll wheel (the weapon wheel's item style switch)
     2001: ('mouse_right', 'mouse_scroll'),   # right button held + wheel (the radio menu's rail)
+    2002: {'pair': ('keycap:W', 'mouse_scroll_vertical')},   # W held + wheel (the throttle level)
 }
 # Every icon number the game's library has (Main's statics), in order.
 GAME_ICONS = sorted(list(PAD) + STICKS)
@@ -100,6 +101,22 @@ def lit(*ims):
     return out
 
 
+def pair(left, right):
+    """Two pictures side by side in one icon (a key and the mouse part used with it)."""
+    left, right = (im.convert('RGBA').crop(im.convert('RGBA').getbbox()) for im in (left, right))
+    def to_h(im, h):
+        return im.resize((max(1, round(im.width * h / im.height)), h), Image.LANCZOS)
+    a, b = to_h(left, 40), to_h(right, 46)
+    if a.width + 1 + b.width > ICON - 2:
+        f = (ICON - 2) / (a.width + 1 + b.width)
+        a, b = to_h(left, round(40 * f)), to_h(right, round(46 * f))
+    out = Image.new('RGBA', (ICON, ICON), (0, 0, 0, 0))
+    x = (ICON - (a.width + 1 + b.width)) // 2
+    out.alpha_composite(a, (x, (ICON - a.height) // 2))
+    out.alpha_composite(b, (x + a.width + 1, (ICON - b.height) // 2))
+    return out
+
+
 def fit(im):
     im = im.convert('RGBA')
     return im if im.size == (ICON, ICON) else im.resize((ICON, ICON), Image.LANCZOS)
@@ -134,6 +151,11 @@ def pictures(glyphs, pack):
         out.append((n, fit(Image.open(path)), f'stick (keyboard & mouse) sticks/{n}.png'))
     keyboard = os.path.join(pack, 'Keyboard & Mouse')
     for n, name in EXTRA.items():
+        if isinstance(name, dict):
+            parts = [Image.open(os.path.join(glyphs, p[len('keycap:'):] + '.png')) if p.startswith('keycap:')
+                     else Image.open(os.path.join(keyboard, p + '.png')) for p in name['pair']]
+            out.append((n, fit(pair(*parts)), 'keycap + Kenney Keyboard & Mouse ' + ' + '.join(name['pair'])))
+            continue
         if isinstance(name, tuple):
             img = lit(*(Image.open(os.path.join(keyboard, part + '.png')).convert('RGBA') for part in name))
             name = ' + '.join(name)

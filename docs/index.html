@@ -225,16 +225,16 @@ S.wheel = {
   mouse: { lmb: ["Equip hovered item", "combat"], rmb: ["Weapons / items view", "menu"], mmb: ["—", ""], wheel: ["Worn item style", "action"], move: ["Point at a slot", "menu"] },
 };
 S.car = {
-  name: "Car & motorbike", note: "Driving any land vehicle. Q opens the radio menu and keeps it open while you drive; the mouse works it. Bicycles and boats add a few keys (see their tabs).",
+  name: "Car & motorbike", note: "Any land vehicle. Q: radio menu. On a rev prompt (W + wheel) the wheel sets the throttle, W applies it.",
   keys: {
-    W: ["Drive", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
+    W: ["Drive / throttle", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
     Space: ["Handbrake", "vehicle"], LShift: ["Lean forward (bike)", "vehicle"], LCtrl: ["Lean back (bike)", "vehicle"],
     F: ["Exit vehicle", "action"], E: ["Horn", "vehicle"], H: ["Lights", "vehicle"], X: ["Duck", "vehicle"], B: ["Boost", "vehicle"],
     R: ["Vehicle melee / reload", "combat"], Tab: ["Weapon wheel (hold)", "combat"], Q: ["Radio menu (open / close)", "menu"],
     Left: ["Indicator left", "vehicle"], Right: ["Indicator right", "vehicle"],
     C: ["Look behind", "camera"], V: ["Camera view", "camera"], N: ["Phone", "menu"], M: ["Map", "menu"], Esc: ["Pause", "menu"],
   },
-  mouse: { lmb: ["Shoot / radio menu: on-off", "combat"], rmb: ["Aim / radio menu: hold + wheel = tabs", "combat"], mmb: ["Look behind", "camera"], wheel: ["Vehicle weapon / radio menu: station", "combat"], move: ["Look around", "camera"] },
+  mouse: { lmb: ["Shoot / radio menu: on-off", "combat"], rmb: ["Aim / radio menu: hold + wheel = tabs", "combat"], mmb: ["Look behind", "camera"], wheel: ["Vehicle weapon / radio: station / rev prompt: throttle", "combat"], move: ["Look around", "camera"] },
 };
 S.radio = {
   name: "Radio menu", note: "In a car: Q opens it and it stays open while you drive (WASD still steer); Q again or getting out closes it. The mouse works it, without shooting or aiming.",

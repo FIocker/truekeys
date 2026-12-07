@@ -57,7 +57,15 @@ pub enum What {
     Key(u16),
     /// `layer:name`: while on, the section `[name]` is looked at first.
     Layer(String),
+    /// `level:+0.05` / `level:-0.05`: changes the throttle level by that much on each press (see
+    /// [`LEVEL`]).
+    Level(f32),
 }
+
+/// An action value of `*level` (e.g. `VEH_ACCELERATE*level`): the action gets the throttle level
+/// (0.05 to 1, 1 to begin with) instead of a fixed value; `level:` targets change it, and it goes
+/// back to 1 when no key using it has been held for `throttle_reset_ms`.
+pub const LEVEL: f32 = f32::INFINITY;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
@@ -141,6 +149,8 @@ pub struct Config {
     /// `log_reads = on`: the run log says which actions the game starts / stops reading (finding
     /// what a new screen or minigame listens to).
     pub log_reads: bool,
+    /// The throttle level (`*level`) goes back to 1 after this long with no key using it held.
+    pub throttle_reset_ms: u64,
     /// The world map: W A S D pan speed (screen pixels per second).
     pub map_pan_speed: f32,
     /// The world map's cursor: screen pixels per mouse count (at 1920 x 1080).
@@ -173,7 +183,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, map_pan_speed: 600.0, map_cursor_speed: 1.0, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, throttle_reset_ms: 2000, map_pan_speed: 600.0, map_cursor_speed: 1.0, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -305,6 +315,12 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
         }
         return Ok(());
     }
+    if let Some(step) = word.strip_prefix("level:") {
+        let d = step.trim_start_matches('+').parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0 && d.abs() <= 1.0);
+        let d = d.ok_or_else(|| alloc::format!("bad level step in {word} (level:+0.05 or level:-0.05)"))?;
+        out.push(Target { what: What::Level(d), tap: false, window: (0, 0), toggle: false });
+        return Ok(());
+    }
     if let Some(name) = word.strip_prefix("layer:") {
         if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
             return Err(alloc::format!("bad layer name in {word}"));
@@ -349,6 +365,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
         return Ok(());
     }
     let (name, value) = match word.split_once('*') {
+        Some((n, "level")) => (n, LEVEL),
         Some((n, v)) => (n, v.parse::<f32>().map_err(|_| alloc::format!("bad value in {word}"))?),
         None => (word, 1.0),
     };
@@ -507,6 +524,7 @@ impl Config {
             "tap_ms" => self.tap_ms = ms()?,
             "wheel_ms" => self.wheel_ms = ms()?,
             "wheel_gap_ms" => self.wheel_gap_ms = ms()?,
+            "throttle_reset_ms" => self.throttle_reset_ms = ms()?,
             "map_pan_speed" | "map_cursor_speed" => {
                 let v = value.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| alloc::format!("{key}: expected a number above 0"))?;
                 match key {
@@ -668,6 +686,15 @@ impl Config {
         self.index(name).is_some_and(|i| self.sections[i].binds.iter().any(|(c, _)| *c == key))
     }
 
+    /// The section whose wheel steps the throttle level (`WheelUp = level:+0.05`): the layer a rev
+    /// prompt turns on by itself.
+    pub fn level_layer(&self) -> Option<&str> {
+        self.sections
+            .iter()
+            .find(|s| s.binds.iter().any(|(k, ts)| (*k == WHEEL_UP || *k == WHEEL_DOWN) && ts.iter().any(|t| matches!(t.what, What::Level(_)))))
+            .map(|s| s.name.as_str())
+    }
+
     /// `chain` with the section `name` in front (a `layer:` that is on), if the file has one.
     pub fn with_layer(&self, mut chain: Vec<usize>, name: &str) -> Vec<usize> {
         if let Some(i) = self.index(name) {
@@ -683,7 +710,7 @@ impl Config {
             !t.tap
                 && match &t.what {
                     What::Pad(p) => *p == Pad::Button(0x2),
-                    What::Key(_) | What::Layer(_) => false,
+                    What::Key(_) | What::Layer(_) | What::Level(_) => false,
                     What::Action(n, _, _) => n == "OPEN_WHEEL_MENU",
                 }
         })
@@ -836,6 +863,19 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert_eq!((t[2].tap, t[2].window), (true, (0, 0)));
         let (_, notes) = Config::parse("[car]\nPeriod = tap(500-400):JUMP tap(x-1):JUMP tap(1-2:JUMP\n");
         assert_eq!(notes.len(), 3, "{notes:?}"); // one note per bad word
+    }
+
+    #[test]
+    fn level_parses() {
+        let (c, notes) = Config::parse("[car]\nW = VEH_ACCELERATE*level layer:throttle\n[throttle : -]\nWheelUp = level:+0.05\nWheelDown = level:-0.05\n");
+        assert!(notes.is_empty(), "{notes:?}");
+        let w = c.lookup(&c.chain("car", false), key_code("W").unwrap()).unwrap();
+        assert_eq!(w[0].what, What::Action("VEH_ACCELERATE".into(), None, LEVEL));
+        let chain = c.with_layer(c.chain("car", false), "throttle");
+        let down = c.lookup(&chain, WHEEL_DOWN).unwrap();
+        assert_eq!(down[0].what, What::Level(-0.05));
+        let (_, notes) = Config::parse("[car]\nW = level:0 level:x level:+2\n");
+        assert_eq!(notes.len(), 3, "{notes:?}");
     }
 
     #[test]
