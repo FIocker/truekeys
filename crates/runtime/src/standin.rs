@@ -64,6 +64,16 @@ unsafe fn supported(base: usize) -> bool {
     stamp == BUILD_TIME_STAMP && size == BUILD_IMAGE_SIZE
 }
 
+/// Whether the image already carries truekeys (an exe the old patcher wrote: a `.tkeys` section).
+/// Then that copy runs and this one only forwards; two would hook the same code.
+unsafe fn patched(base: usize) -> bool {
+    let nt = base + ((base + 0x3C) as *const u32).read_unaligned() as usize;
+    let count = ((nt + 6) as *const u16).read_unaligned() as usize;
+    let optional = ((nt + 0x14) as *const u16).read_unaligned() as usize;
+    let first = nt + 0x18 + optional;
+    (0..count.min(96)).any(|i| core::slice::from_raw_parts((first + 40 * i) as *const u8, 8).starts_with(b".tkeys"))
+}
+
 /// The DLL's entry point (build.rs: `/ENTRY`). On process attach: the game's image is mapped and
 /// its imports bound, its entry point not run yet; start truekeys on it, as the patched exe's
 /// entry stub does. Another build: only the forwarding.
@@ -73,7 +83,7 @@ pub extern "system" fn truekeys_dll_main(_module: *mut c_void, reason: u32, _res
     if reason == DLL_PROCESS_ATTACH {
         // SAFETY: the host's GetModuleHandleW(NULL) gives the game's image; its header is mapped.
         let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
-        if base != 0 && unsafe { supported(base) } {
+        if base != 0 && unsafe { supported(base) && !patched(base) } {
             // SAFETY: written once, before truekeys_start reads it, on the loading thread.
             unsafe { core::ptr::write_volatile(&raw mut TRUEKEYS_IMPORT_DIR, BUILD_IMPORT_DIR) };
             truekeys_start(base);

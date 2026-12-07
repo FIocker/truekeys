@@ -291,16 +291,16 @@ S.lockpick = {
   mouse: { lmb: ["—", ""], rmb: ["—", ""], mmb: ["—", ""], wheel: ["—", ""], move: ["Right stick", "move"] },
 };
 S.menu = {
-  name: "Menus & map", note: "Pause menu, settings, the map, shops and the phone.",
+  name: "Menus & map", note: "Pause menu, settings, the map, shops and the phone. On the map the mouse moves the cursor; hold the left button and drag to move the map with it.",
   keys: {
-    W: ["Navigate", "menu"], A: ["Navigate", "menu"], S: ["Navigate", "menu"], D: ["Navigate", "menu"],
+    W: ["Navigate / pan map", "menu"], A: ["Navigate / pan map", "menu"], S: ["Navigate / pan map", "menu"], D: ["Navigate / pan map", "menu"],
     Up: ["Navigate", "menu"], Down: ["Navigate", "menu"], Left: ["Navigate", "menu"], Right: ["Navigate", "menu"],
     Enter: ["Accept", "menu"], Space: ["Accept", "menu"], LCtrl: ["Back", "menu"], Esc: ["Back / pause", "menu"], Backspace: ["Back", "menu"],
     Q: ["Previous tab", "menu"], E: ["Next tab", "menu"], PageUp: ["Previous sub-tab", "menu"], PageDown: ["Next sub-tab", "menu"],
     R: ["Option / add marker", "menu"], Y: ["Extra option", "menu"], Tab: ["Extra option", "menu"], Delete: ["Delete", "menu"],
     C: ["Recenter map", "camera"], V: ["2D map view", "camera"], M: ["Select / close map", "menu"],
   },
-  mouse: { lmb: ["Accept / set waypoint", "menu"], rmb: ["Back", "menu"], mmb: ["—", ""], wheel: ["Zoom map", "camera"], move: ["Pointer / drag map", "menu"] },
+  mouse: { lmb: ["Accept / waypoint; hold + drag: move map", "menu"], rmb: ["Back", "menu"], mmb: ["—", ""], wheel: ["Zoom map at the cursor", "camera"], move: ["Map cursor", "menu"] },
 };
 const ORDER = ["foot", "aim", "wheel", "car", "radio", "bicycle", "boat", "air", "parachute", "lockpick", "menu"];
 

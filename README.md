@@ -11,14 +11,44 @@
   <a href="https://fivenine.github.io/truekeys/"><img src="docs/img/open-map.svg" alt="Open the interactive control map" height="56"></a>
 </p>
 
-Native keyboard & mouse controls for one console build of a game that PC hosts can run
-(`game.exe`, the supported build below). Each key sends the game's **own control actions** for
-the player's current state, on foot, in each kind of vehicle, in menus, instead of pretending to
-be a controller. The mouse turns the camera inside the game's own camera update, and button
-prompts show keycaps instead of controller buttons.
+Native keyboard & mouse controls for one console build of a game that PC hosts can run.
 
-Nothing from the game is included. The plug-in is linked into **your own copy** of the game's
-exe by a patcher; the original file is only read.
+## Install
+
+1. Download the installer from [Releases](https://github.com/FiveNine/truekeys/releases):
+   `truekeys-installer.exe` on Windows, `truekeys-installer` on Linux (make it executable first:
+   right-click → Properties → *Allow executing*, or `chmod +x truekeys-installer`).
+2. Run it, press **Browse…** and pick the game folder (the one with the game's `.exe`). It checks
+   that the game is the [supported build](#supported-build).
+3. Press **Install**.
+4. Start the game with your host the way you always do. **Shift+F10** turns truekeys off and on.
+
+To update, run a newer installer and press **Update**: your `truekeys.ini` gets the new default
+bindings and keeps every line you changed, added or removed (the old file stays as
+`truekeys.ini.before-<n>`). **Uninstall** puts the game's files back as they were and leaves your
+`truekeys.ini`.
+
+What it does in the game folder:
+
+- `amd_fidelityfx_loader_xbox.dll`: the game's FidelityFX loader is kept as
+  `amd_fidelityfx_loader_xbox_original.dll` and truekeys takes its place. Hosts load the DLLs a
+  game ships beside its exe, so truekeys starts with the game; every call to the loader goes on to
+  the original, so the game's upscaler works as before.
+- `input_icons_truekeys.gfx`: the keycap icons for button prompts.
+- `truekeys.ini`: your bindings (new, or upgraded as above).
+
+Without a window: `truekeys-installer --install <game folder>` (also `--uninstall`, `--status`).
+
+## What it is
+
+Each key sends the game's **own control actions** for the player's current state (on foot, in
+each kind of vehicle, in menus) instead of pretending to be a controller. The mouse turns the
+camera inside the game's own camera update, and button prompts show keycaps instead of controller
+buttons.
+
+Nothing from the game is included, and the game's exe isn't changed: the installer puts truekeys
+next to **your own copy** of the game (`game.exe`, the supported build below), and your host runs
+the game as it always has.
 
 ## Supported build
 
@@ -26,42 +56,50 @@ exe by a patcher; the original file is only read.
 |---|---|
 | `game.exe` | `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993` |
 
-The runtime uses fixed code addresses of this build. The patcher refuses any other file.
+The runtime uses fixed code addresses of this build. The installer refuses any other.
 
 ## What you need
 
 - Your own copy of the supported `game.exe`.
-- A host that runs it on PC and
-  - delivers raw mouse input (`WM_INPUT`) to the game's window,
-  - does **not** also turn keyboard and mouse into a controller (keys would act twice),
-  - runs the patched copy (`game_truekeys.exe`) the way it runs the original.
+- A host that runs it on PC, loads the DLLs the game ships beside its exe (larp, larp-amd and
+  whiplash do) and delivers raw mouse input (`WM_INPUT`) to the game's window.
+
+Nothing about the host needs changing. While truekeys is on it ignores the controller input the
+host makes from your keyboard and mouse (`host_pad = ignore` in `truekeys.ini`), so keys only do
+what `truekeys.ini` says.
 
 ## Build
 
 Requirements: [rustup](https://rustup.rs) (the toolchain and Windows target in
-`rust-toolchain.toml` install themselves), Python 3 with Pillow.
+`rust-toolchain.toml` install themselves), Python 3 with Pillow, and for the Windows installer
+from Linux [cargo-xwin](https://github.com/rust-cross/cargo-xwin).
 
 ```sh
-cargo build --release                      # target/x86_64-pc-windows-msvc/release/truekeys_runtime.dll
-python3 tools/build_icon_library.py        # out/input_icons_truekeys.gfx
-python3 patcher/truekeys_patch.py /path/to/game.exe
+cargo build --release -p truekeys-runtime --features standin --target-dir target/standin   # the DLL the installer puts in
+python3 tools/build_icon_library.py                                                        # out/input_icons_truekeys.gfx
+cd installer
+cargo build --release --target x86_64-unknown-linux-gnu                                    # the Linux installer
+cargo xwin build --release --target x86_64-pc-windows-msvc                                 # the Windows installer
 ```
 
-From a release download (the build's output with `patcher/`), only the last step is needed:
-`python3 patcher/truekeys_patch.py /path/to/game.exe` (Python 3 on Windows too).
+The installer carries the three files it installs, so build them first. Tests:
+`cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime`, in
+`installer/` `cargo test --target x86_64-unknown-linux-gnu`, and
+`python3 -m unittest discover -s patcher` (use your host triple). After a change to
+`config/truekeys.ini` is committed, run `tools/previous_defaults.py` so updates recognise the old default.
 
-The patcher writes next to `game.exe`:
+<details>
+<summary><b>The older way: a patched copy of the exe</b></summary>
 
-- `game_truekeys.exe`: your exe with the runtime linked in;
-- `input_icons_truekeys.gfx`: the keycap / button icon library;
-- `truekeys.ini`: the default bindings. If you already have one, it is upgraded instead: new
-  default bindings arrive and every line you changed, added or removed stays as you had it (the old
-  file is kept as `truekeys.ini.before-<n>`).
+&nbsp;
 
-Launch `game_truekeys.exe` from your host in place of `game.exe`.
+`patcher/truekeys_patch.py /path/to/game.exe` (after `cargo build --release`) links the runtime
+into a copy, `game_truekeys.exe`, next to the original, with the icon library and `truekeys.ini`.
+The copy's hash differs from the original's, so hosts that know builds by hash need to be told
+it's a patched copy (for larp-amd: `patches/`). The installer needs none of that; it also removes
+these copies on Uninstall.
 
-Unit tests run on the build machine: `cargo test --target x86_64-unknown-linux-gnu -p truekeys-controls -p truekeys-runtime`
-(use your host triple).
+</details>
 
 ## Using it
 
@@ -191,83 +229,27 @@ Click a problem to open it. When asking for help, include `truekeys.log`, the ne
 `truekeys-run<N>.log` and your host's log from the start of the run.
 
 <details>
-<summary><b>The host stops at start-up: "build unknown" / "no table of … for this build"</b></summary>
+<summary><b>Installed, but nothing changes in the game (no <code>truekeys.log</code> next to it)</b></summary>
 
 &nbsp;
 
-**Cause.** Hosts that keep fixes per game build recognise the build by the exe's hash. The
-patched copy (`game_truekeys.exe`) has a different hash from the original, so the host doesn't
-know it and stops. Renaming the patched copy to the original name doesn't help: the hash is still
-different.
+**Cause.** truekeys isn't in place, or the game was started from another folder.
 
-**Fix.** The host has to be told that the exe is a patched copy of your original. For
-**larp-amd 4.5.1**, apply the patch in [`patches/larp-amd-4.5.1.patch`](patches/larp-amd-4.5.1.patch)
-and rebuild larp:
-
-1. Get larp-amd's source and add truekeys' changes with the script
-   [`patches/larp-amd-truekeys.ps1`](patches/larp-amd-truekeys.ps1). It finds each spot by its
-   code, skips anything already added, and writes nothing if a spot can't be found:
-
-   ```powershell
-   git clone https://github.com/iceboerg00/larp-amd
-   cd larp-amd
-   Invoke-WebRequest https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-truekeys.ps1 -OutFile larp-amd-truekeys.ps1
-   powershell -ExecutionPolicy Bypass -File larp-amd-truekeys.ps1
-   ```
-   It lists each change as *added* or *already there*.
-
-   Or, with git on larp-amd 4.5.1 exactly, apply the same changes as a patch (Linux:
-   `curl -LO` instead of `Invoke-WebRequest`):
-   ```powershell
-   git checkout v2026.12.06-amd-4.5.1
-   Invoke-WebRequest https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-4.5.1.patch -OutFile larp-amd-4.5.1.patch
-   git apply --ignore-whitespace larp-amd-4.5.1.patch
-   ```
-   Download the files with these commands; don't copy them from the browser.
-
-   Either way, larp gets:
-   - `LARP_RETAIL_EXE`: run a patched copy as the original build;
-   - `LARP_CONTROLS=native`: raw mouse for truekeys' camera, keys left to truekeys (only Enter,
-     Backspace, Y and the arrows press the stand-in pad, for the screens before truekeys starts);
-   - the arrow keys' extended scan codes.
-2. Build larp-amd the way its own README describes, and use that `larp.exe`.
-3. Set these before larp starts (in `launch.ps1`, or your shell):
-   ```powershell
-   $env:LARP_RETAIL_EXE = "C:\path\to\your\original\game.exe"
-   $env:LARP_CONTROLS = "native"
-   $env:LARP_PROMPTS = "xbox"
-   ```
-   `LARP_RETAIL_EXE` must name the **unmodified** exe. `LARP_PROMPTS=xbox` leaves the prompts
-   to truekeys.
-4. Launch `game_truekeys.exe` the way you launched `game.exe` before.
-
-**Check.** larp's log shows `retail as … (LARP_RETAIL_EXE; run file …)` and the build's name
-instead of `build unknown`.
+**Fix.** Run the installer on the folder the host starts the game from and check it says
+*installed and up to date*. Verifying or updating the game's files puts the game's own
+`amd_fidelityfx_loader_xbox.dll` back; install again afterwards.
 
 </details>
 
 <details>
-<summary><b><code>git apply</code> says "corrupt patch" or "patch does not apply"</b></summary>
+<summary><b>I used the older patched exe (<code>game_truekeys.exe</code>) before</b></summary>
 
 &nbsp;
 
-**Cause.** The patch was copied from a web page or saved by an editor, which drops its last line
-break or changes its line endings. An earlier version of this page also asked to save the patch
-as `truekeys-larp.patch` by copying it; that copy breaks the same way.
-
-Or larp's source isn't a clean 4.5.1: a file was edited (by hand, or by an earlier attempt), or
-the checkout of the 4.5.1 tag didn't happen. `git apply` then names the first file that differs.
-
-**Fix.** Use the script in step 1 of *The host stops at start-up* instead: it doesn't need an
-exact version or a clean folder. To stay with the patch, delete any copied patch file, download
-it with the command in step 1, then reset larp's source to a clean 4.5.1 and apply again:
-```powershell
-git reset --hard v2026.12.06-amd-4.5.1
-git apply --ignore-whitespace larp-amd-4.5.1.patch
-```
-`git reset --hard` discards changes to larp's own files (the downloaded patch and build output
-stay). If it still fails, `git describe --tags --always` and `git status --short` show which
-version you're on and what's changed; include them when asking for help.
+Start the game's own exe again, and take out what the older way needed: `LARP_RETAIL_EXE`,
+`LARP_CONTROLS=native` and the larp-amd patch aren't needed any more (keep `LARP_CONTROLS` on
+anything but `pad`). The installer's **Uninstall** removes the old copy; if it finds one, truekeys
+stays off inside it so the two never run at once.
 
 </details>
 
@@ -276,10 +258,10 @@ version you're on and what's changed; include them when asking for help.
 
 &nbsp;
 
-**Cause.** The host turns keyboard and mouse into a controller on top of truekeys.
+**Cause.** `host_pad = keep` in `truekeys.ini`, so the host's own keyboard-to-controller mapping
+counts too.
 
-**Fix.** Switch the host's own keyboard & mouse mapping off, but keep it passing raw mouse input
-to the game. On larp-amd: `LARP_CONTROLS=native` (see the first problem), not `mnk` or `auto`.
+**Fix.** Set `host_pad = ignore` (the default). A controller then needs Shift+F10 (truekeys off).
 
 </details>
 
@@ -291,8 +273,8 @@ to the game. On larp-amd: `LARP_CONTROLS=native` (see the first problem), not `m
 **Cause.** truekeys reads raw mouse input (`WM_INPUT`) from the game's window, and the host isn't
 delivering it. `truekeys-run<N>.log` then says *no WM_INPUT has reached the mod's window hook*.
 
-**Fix.** Use a host mode that keeps raw mouse input without mapping keys to a controller
-(larp-amd: `LARP_CONTROLS=native`).
+**Fix.** Use the host's keyboard & mouse mode (larp-amd: the default, or `LARP_CONTROLS=mnk`; not
+`pad`), and click into the game window once so it captures the mouse.
 
 </details>
 
@@ -304,30 +286,20 @@ delivering it. `truekeys-run<N>.log` then says *no WM_INPUT has reached the mod'
 **Cause.** The host replaces the prompts itself, or truekeys didn't find its icon library.
 
 **Fix.** Switch the host's own prompt replacement off (larp-amd: `LARP_PROMPTS=xbox`), and check
-that `input_icons_truekeys.gfx` is next to the patched exe. `truekeys.log` says
+that `input_icons_truekeys.gfx` is next to the game's exe. `truekeys.log` says
 *library: … loaded* when it found it.
 
 </details>
 
 <details>
-<summary><b>The patcher says "not the supported build"</b></summary>
+<summary><b>The installer says "No supported game exe in this folder"</b></summary>
 
 &nbsp;
 
-**Cause.** Your `game.exe` is a different version.
+**Cause.** The folder has no exe, or your `game.exe` is a different version.
 
-**Fix.** Only the build with the SHA-256 under [Supported build](#supported-build) works.
-
-</details>
-
-<details>
-<summary><b>No <code>truekeys.log</code> appears next to the game</b></summary>
-
-&nbsp;
-
-**Cause.** The original exe was launched, not the patched copy.
-
-**Fix.** Launch `game_truekeys.exe` (your exe's name plus `_truekeys`).
+**Fix.** Pick the folder with the game's `.exe`. Only the build with the SHA-256 under
+[Supported build](#supported-build) works.
 
 </details>
 
@@ -336,11 +308,11 @@ that `input_icons_truekeys.gfx` is next to the patched exe. `truekeys.log` says
 
 &nbsp;
 
-**Cause.** Your `truekeys.ini` is from before the update. Patchers before this one kept an existing
-file as it was, so new default bindings never reached it.
+**Cause.** Your `truekeys.ini` is from before the update, and the update didn't upgrade it (older
+patchers kept an existing file as it was).
 
-**Fix.** Run the patcher again; it upgrades your file and keeps your own changes. Without
-re-patching, upgrade only the bindings:
+**Fix.** Run the installer and press **Update** (or **Reinstall**): it upgrades your file and keeps
+your own changes, and says which. Without the installer:
 
 ```sh
 python3 patcher/ini_upgrade.py /path/to/game/truekeys.ini
@@ -353,11 +325,14 @@ as `truekeys.ini.before-<n>`.
 
 ## How it works
 
-- **Patcher** (`patcher/truekeys_patch.py`): checks the exe's SHA-256, adds one section holding an entry
-  stub and the runtime (rebased, its relocations merged into the exe's), and points the entry
-  point at the stub. The stub calls `truekeys_start(image base)`, then the game's own entry, so the
-  plug-in is in place before any game code runs.
-- **Runtime** (`crates/runtime`, a freestanding DLL with no imports): finds the Windows functions
+- **Installer** (`installer/`, egui): finds the game exe by SHA-256, keeps the game's FidelityFX
+  loader under another name and puts the runtime in its place (built with `--features standin`: a
+  DLL whose entry starts truekeys and whose five exports jump to the original's), writes the icon
+  library, writes or upgrades `truekeys.ini`.
+- **Stand-in start-up** (`crates/runtime/src/standin.rs`): the host maps the game's DLLs and calls
+  their entry before the game's own; truekeys' entry checks the image is the supported build
+  (header time stamp and size) and starts the plug-in there, before any game code runs.
+- **Runtime** (`crates/runtime`, a freestanding DLL): finds the Windows functions
   it needs through the game's import table and the loaded system modules, serves the icon
   library to every UI movie that asks for the game's own, swaps controller icons in prompts for
   the keycaps of the keys bound to them, and starts the controls.
@@ -376,15 +351,16 @@ as `truekeys.ini.before-<n>`.
 ```
 crates/host       Windows plumbing (no_std)
 crates/controls   the controls
-crates/runtime    the DLL the patcher links in (keycaps, start-up)
-patcher/          truekeys_patch.py, ini_upgrade.py (brings an old truekeys.ini up to date)
+crates/runtime    the runtime (keycaps, start-up); with --features standin, the DLL the installer puts in
+installer/        the installer (Windows and Linux)
+patcher/          the older patcher, ini_upgrade.py (brings an old truekeys.ini up to date)
 tools/            build_icon_library.py, previous_defaults.py (config/previous from git)
 assets/keycaps    keycap and stick pictures (glyphs.bin = keycap order)
 assets/kenney     Kenney "Input Prompts" pictures used for controller buttons
 config/           default truekeys.ini; previous/: every earlier default (for the upgrade)
 docs/             the control map page (GitHub Pages) and the README images
 data/actions.tsv  the game's action table: index, name hash, name (where used)
-patches/          larp-amd changes truekeys needs: a script and a git patch (see Troubleshooting)
+patches/          larp-amd changes only the older patched exe needs
 ```
 
 ## License

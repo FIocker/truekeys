@@ -5,6 +5,9 @@ fn main() {
     if !std::env::var("TARGET").is_ok_and(|t| t.contains("windows-msvc")) {
         return;
     }
+    // Freestanding: no C runtime or default libraries; relocatable (the patcher places it).
+    println!("cargo:rustc-cdylib-link-arg=/NODEFAULTLIB");
+    println!("cargo:rustc-cdylib-link-arg=/DYNAMICBASE");
     if std::env::var_os("CARGO_FEATURE_STANDIN").is_some() {
         println!("cargo:rustc-cdylib-link-arg=/ENTRY:truekeys_dll_main");
         // The original FidelityFX loader's exports, each a jump to the original (standin.rs).

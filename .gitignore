@@ -2,3 +2,4 @@
 /out
 *.tmp
 __pycache__/
+/installer/target

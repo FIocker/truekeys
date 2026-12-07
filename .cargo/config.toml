@@ -6,8 +6,5 @@ target = "x86_64-pc-windows-msvc"
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
-# /NOENTRY (or the stand-in's /ENTRY) comes from crates/runtime/build.rs.
-rustflags = [
-  "-C", "link-arg=/NODEFAULTLIB",
-  "-C", "link-arg=/DYNAMICBASE",
-]
+# The runtime's link flags (/NODEFAULTLIB, /DYNAMICBASE, and /NOENTRY or the stand-in's /ENTRY) come
+# from crates/runtime/build.rs, so they apply to it alone (not to installer/, a normal program).
