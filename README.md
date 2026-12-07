@@ -175,268 +175,111 @@ Every layout is also on the [interactive control map](https://fivenine.github.io
 
 ## Troubleshooting
 
-**The host stops at start-up: "build unknown", or "no table of … for this build".**
-Hosts that keep fixes per game build recognise the build by the exe's hash. The patched copy
-(`game_truekeys.exe`) has a different hash from the original, so the host doesn't know it and
-refuses to start. The host needs to be told that the exe is a patched copy of your original.
+Click a problem to open it. When asking for help, include `truekeys.log`, the newest
+`truekeys-run<N>.log` and your host's log from the start of the run.
 
-For **larp-amd** (4.5.1), add that option, and a controls mode that leaves keys to truekeys:
+<details>
+<summary><b>The host stops at start-up: "build unknown" / "no table of … for this build"</b></summary>
 
-1. Get larp-amd's source at 4.5.1:
+&nbsp;
+
+**Cause.** Hosts that keep fixes per game build recognise the build by the exe's hash. The
+patched copy (`game_truekeys.exe`) has a different hash from the original, so the host doesn't
+know it and stops. Renaming the patched copy to the original name doesn't help: the hash is still
+different.
+
+**Fix.** The host has to be told that the exe is a patched copy of your original. For
+**larp-amd 4.5.1**, apply the patch in [`patches/larp-amd-4.5.1.patch`](patches/larp-amd-4.5.1.patch)
+and rebuild larp:
+
+1. Get larp-amd's source at 4.5.1 and apply the patch:
    ```sh
    git clone https://github.com/iceboerg00/larp-amd
    cd larp-amd
    git checkout v2026.12.06-amd-4.5.1
+   curl -LO https://raw.githubusercontent.com/FiveNine/truekeys/main/patches/larp-amd-4.5.1.patch
+   git apply larp-amd-4.5.1.patch
    ```
-2. Save the patch below as `truekeys-larp.patch` in that folder and apply it:
-   ```sh
-   git apply truekeys-larp.patch
-   ```
-   It adds `LARP_RETAIL_EXE` (run a patched copy as the original build), `LARP_CONTROLS=native`
-   (raw mouse for truekeys' camera, keys left to truekeys; only Enter, Backspace, Y and the
-   arrows press the stand-in pad, for the screens before truekeys starts), and the arrow keys'
-   extended scan codes.
-3. Build larp-amd the way its own README describes, and use that `larp.exe`.
-4. Before larp starts (in `launch.ps1`, or your shell), set:
+   The patch adds:
+   - `LARP_RETAIL_EXE`: run a patched copy as the original build;
+   - `LARP_CONTROLS=native`: raw mouse for truekeys' camera, keys left to truekeys (only Enter,
+     Backspace, Y and the arrows press the stand-in pad, for the screens before truekeys starts);
+   - the arrow keys' extended scan codes.
+2. Build larp-amd the way its own README describes, and use that `larp.exe`.
+3. Set these before larp starts (in `launch.ps1`, or your shell):
    ```powershell
    $env:LARP_RETAIL_EXE = "C:\path\to\your\original\game.exe"
    $env:LARP_CONTROLS = "native"
    $env:LARP_PROMPTS = "xbox"
    ```
-   `LARP_RETAIL_EXE` must name the **unmodified** exe. `LARP_PROMPTS=xbox` leaves the prompts to
-   truekeys (larp's own keycaps would draw over them). Then launch `game_truekeys.exe` as you
-   launched `game.exe` before.
+   `LARP_RETAIL_EXE` must name the **unmodified** exe. `LARP_PROMPTS=xbox` leaves the prompts
+   to truekeys.
+4. Launch `game_truekeys.exe` the way you launched `game.exe` before.
 
-The log then shows `retail as … (LARP_RETAIL_EXE; run file …)` and the build's name instead of
-`build unknown`.
-
-<details>
-<summary><b>truekeys-larp.patch</b> (for larp-amd 4.5.1)</summary>
-
-```diff
-diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
-index 9c5c25f..4c4918c 100644
---- a/apps/larp/src/run.rs
-+++ b/apps/larp/src/run.rs
-@@ -22,7 +22,23 @@ pub fn run(
-     larp_hle::modules::lifecycle::wait_for_previous();
-     let cfg = larp_core::Config::load()?;
-     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
--    let prepared = larp_loader::prepare(&original)?;
-+    let mut prepared = larp_loader::prepare(&original)?;
-+    // `LARP_RETAIL_EXE=<path>`: the executable run is a patched copy of that retail build (a
-+    // mod linked in by a patcher, e.g. truekeys: added sections, a new entry point), so the
-+    // build's checks and hooks go by the retail file's hash. The prepared image keeps its own
-+    // name.
-+    if let Some(retail) = std::env::var_os("LARP_RETAIL_EXE").filter(|v| !v.is_empty()) {
-+        let retail = std::path::PathBuf::from(retail);
-+        let stock = std::fs::read(&retail).with_context(|| format!("reading {}", retail.display()))?;
-+        let stock_hash = blake3::hash(&stock);
-+        anyhow::ensure!(
-+            larp_game::identify(&stock_hash.to_hex()).is_some(),
-+            "LARP_RETAIL_EXE is no known build ({})",
-+            stock_hash.to_hex()
-+        );
-+        println!("retail as      {} (LARP_RETAIL_EXE; run file {})", stock_hash.to_hex(), prepared.file_hash.to_hex());
-+        prepared.original_hash = stock_hash;
-+    }
-     let hash = prepared.original_hash.to_hex();
-     let build = larp_game::identify(&hash);
-     match build {
-diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
-index b3bebbb..3d65d7b 100644
---- a/crates/larp-hle/src/modules/gameinput.rs
-+++ b/crates/larp-hle/src/modules/gameinput.rs
-@@ -210,6 +210,9 @@ trait Source: Send {
- type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
- 
- fn fallback(keys: &[KeyState]) -> PadState {
-+    if mouse::native_controls() {
-+        return mouse::native_pad(keys);
-+    }
-     if mouse::mnk_enabled() {
-         return mouse::mnk_pad(keys);
-     }
-@@ -1577,7 +1580,7 @@ mod host {
-         down.into_iter()
-             .map(|vk| KeyState {
-                 // SAFETY: plain query.
--                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-+                scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
-                 virtual_key: vk,
-                 // shortcut: no characters (code point 0);
-                 // the title reads scan codes and virtual keys only.
-@@ -1586,6 +1589,33 @@ mod host {
-             .collect()
-     }
- 
-+    /// The extended keys' scan codes (0xE0xx). Wine's `MapVirtualKeyW(.., MAPVK_VK_TO_VSC_EX)`
-+    /// leaves the 0xE0 off, so the title took the arrows, Page Up / Down, Home, End, Insert and
-+    /// Delete for the numpad keys with the same code (Page Up came in as Num 9, the arrows as
-+    /// Num 8 / 2 / 4 / 6).
-+    fn extended_scan(vk: u8, mapped: u32) -> u32 {
-+        let code = match vk {
-+            0x21 => 0xE049, // Page Up
-+            0x22 => 0xE051, // Page Down
-+            0x23 => 0xE04F, // End
-+            0x24 => 0xE047, // Home
-+            0x25 => 0xE04B, // Left
-+            0x26 => 0xE048, // Up
-+            0x27 => 0xE04D, // Right
-+            0x28 => 0xE050, // Down
-+            0x2D => 0xE052, // Insert
-+            0x2E => 0xE053, // Delete
-+            0x5B => 0xE05B, // left Windows
-+            0x5C => 0xE05C, // right Windows
-+            0x5D => 0xE05D, // menu
-+            0x6F => 0xE035, // numpad /
-+            0xA3 => 0xE01D, // right Ctrl
-+            0xA5 => 0xE038, // right Alt
-+            _ => return mapped,
-+        };
-+        if mapped & 0xFF00 == 0 { code } else { mapped }
-+    }
-+
-     /// The foreground window is one of ours (the title's or our fallback).
-     fn focused() -> bool {
-         let mut process = 0;
-diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
-index 0607234..a2c1344 100644
---- a/crates/larp-hle/src/modules/gameinput/mouse.rs
-+++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
-@@ -23,6 +23,11 @@ pub enum ControlsMode {
-     Auto,
-     Mnk,
-     Pad,
-+    /// `LARP_CONTROLS=native`: a mod binds keys to the title's own actions (e.g. truekeys).
-+    /// The mouse is captured and read raw (for the mod's camera) as in `mnk`, but neither keys
-+    /// nor mouse press the pad, except the few keys of [`native_pad`] for the screens before
-+    /// the mod runs.
-+    Native,
- }
- 
- pub fn controls_mode() -> ControlsMode {
-@@ -36,6 +41,7 @@ pub fn controls_mode() -> ControlsMode {
-         match v.as_str() {
-             "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
-             "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-+            "native" | "actions" => ControlsMode::Native,
-             _ => ControlsMode::Auto,
-         }
-     })
-@@ -45,6 +51,22 @@ pub fn mnk_enabled() -> bool {
-     controls_mode() != ControlsMode::Pad
- }
- 
-+/// The keys bound to the title's actions by a mod ([`ControlsMode::Native`]).
-+pub fn native_controls() -> bool {
-+    controls_mode() == ControlsMode::Native
-+}
-+
-+/// The stand-in pad in [`ControlsMode::Native`]: Enter = A, Backspace = B, Y = Y and the arrows
-+/// = the D-pad, for start-up screens and menus before the mod runs (it ignores these pad
-+/// buttons while it handles their keys itself); nothing else, no sticks, no triggers.
-+pub(super) fn native_pad(keys: &[KeyState]) -> PadState {
-+    const KEYS: [(u8, u32); 7] = [(0x0D, A), (0x08, B), (b'Y', Y), (0x26, UP), (0x28, DOWN), (0x25, LEFT), (0x27, RIGHT)];
-+    PadState {
-+        buttons: KEYS.iter().filter(|(vk, _)| key_held(keys, *vk)).fold(0, |all, (_, bit)| all | bit),
-+        ..PadState::default()
-+    }
-+}
-+
- static RAW_DX: AtomicI32 = AtomicI32::new(0);
- static RAW_DY: AtomicI32 = AtomicI32::new(0);
- static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-@@ -691,3 +713,31 @@ mod tests {
-         assert_eq!(parse_vk("0x45"), Some(0x45));
-     }
- }
-+
-+#[cfg(test)]
-+mod native_tests {
-+    use super::*;
-+
-+    fn key(vk: u8) -> KeyState {
-+        KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false }
-+    }
-+
-+    /// `LARP_CONTROLS=native`: only Enter, Backspace, Y and the arrows press the pad; the keys
-+    /// the mod binds to actions (W A S D, Space, Tab, Q, E, Z, C, the mouse's keys...) press
-+    /// nothing.
-+    #[test]
-+    fn the_native_pad_has_only_the_start_up_keys() {
-+        let all: Vec<KeyState> = (1u8..=0xFE).map(key).collect();
-+        let pad = native_pad(&all);
-+        assert_eq!(pad.buttons, A | B | Y | UP | DOWN | LEFT | RIGHT);
-+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 0.0));
-+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.0, 0.0, 0.0, 0.0));
-+        let game_keys: Vec<KeyState> = [b'W', b'A', b'S', b'D', 0x20, 0x09, b'Q', b'E', b'Z', b'C', 0x10, 0x11, 0x1B]
-+            .into_iter()
-+            .map(key)
-+            .collect();
-+        assert_eq!(native_pad(&game_keys), PadState::default());
-+        assert_eq!(native_pad(&[key(0x0D)]).buttons, A);
-+        assert_eq!(native_pad(&[key(0x27), key(0x08)]).buttons, RIGHT | B);
-+    }
-+}
-diff --git a/crates/larp-loader/src/prepare.rs b/crates/larp-loader/src/prepare.rs
-index b6b3868..ae6f368 100644
---- a/crates/larp-loader/src/prepare.rs
-+++ b/crates/larp-loader/src/prepare.rs
-@@ -22,12 +22,16 @@ pub struct PreparedImage {
-     pub bytes: Vec<u8>,
-     /// BLAKE3 of the original bytes: identifies the exact build.
-     pub original_hash: blake3::Hash,
-+    /// BLAKE3 of the bytes this image was made from; names the patched copy. Differs from
-+    /// `original_hash` when a patched copy of a retail build runs as that build
-+    /// (`LARP_RETAIL_EXE`).
-+    pub file_hash: blake3::Hash,
- }
- 
- impl PreparedImage {
-     /// File name for the patched copy, unique per original build.
-     pub fn file_name(&self) -> String {
--        format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
-+        format!("larp-image-{}.dll", &self.file_hash.to_hex()[..16])
-     }
- }
- 
-@@ -110,6 +114,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-         info,
-         bytes,
-         original_hash: blake3::hash(original),
-+        file_hash: blake3::hash(original),
-     })
- }
- 
-```
+**Check.** larp's log shows `retail as … (LARP_RETAIL_EXE; run file …)` and the build's name
+instead of `build unknown`.
 
 </details>
 
-**Keys do two things at once (for example a key also presses a controller button).**
-The host is turning keyboard and mouse into a controller on top of truekeys. Switch the host's
-own keyboard & mouse mapping off, but keep it passing raw mouse input to the game (see the next
-entry). On larp-amd: `LARP_CONTROLS=native` (patch above), not `mnk` or `auto`.
+<details>
+<summary><b>Keys do two things at once (a key also presses a controller button)</b></summary>
 
-**The mouse doesn't turn the camera.**
-truekeys reads raw mouse input (`WM_INPUT`) from the game's window. If the host's "controller
-only" mode stops delivering it, `truekeys-run<N>.log` says *no WM_INPUT has reached the mod's
-window hook*. Use a host mode that keeps raw mouse input without mapping keys to a controller.
+&nbsp;
 
-**Prompts show controller buttons, or two kinds of keycaps.**
-truekeys draws keycaps itself. Switch the host's own button-prompt replacement off (keep the
-stock prompts there), and check that `input_icons_truekeys.gfx` is next to the patched exe;
-`truekeys.log` says *library: … loaded* when it found it.
+**Cause.** The host turns keyboard and mouse into a controller on top of truekeys.
 
-**The patcher says "not the supported build".**
-Your `game.exe` is a different version. Only the build with the SHA-256 above is supported.
+**Fix.** Switch the host's own keyboard & mouse mapping off, but keep it passing raw mouse input
+to the game. On larp-amd: `LARP_CONTROLS=native` (see the first problem), not `mnk` or `auto`.
 
-**No `truekeys.log` appears next to the game.**
-The original exe was launched, not the patched copy. Launch `game_truekeys.exe` (the name is
-your exe's name plus `_truekeys`).
+</details>
 
-When asking for help, include `truekeys.log`, the newest `truekeys-run<N>.log`, and your host's
-log from the start of the run.
+<details>
+<summary><b>The mouse doesn't turn the camera</b></summary>
+
+&nbsp;
+
+**Cause.** truekeys reads raw mouse input (`WM_INPUT`) from the game's window, and the host isn't
+delivering it. `truekeys-run<N>.log` then says *no WM_INPUT has reached the mod's window hook*.
+
+**Fix.** Use a host mode that keeps raw mouse input without mapping keys to a controller
+(larp-amd: `LARP_CONTROLS=native`).
+
+</details>
+
+<details>
+<summary><b>Prompts show controller buttons, or two kinds of keycaps</b></summary>
+
+&nbsp;
+
+**Cause.** The host replaces the prompts itself, or truekeys didn't find its icon library.
+
+**Fix.** Switch the host's own prompt replacement off (larp-amd: `LARP_PROMPTS=xbox`), and check
+that `input_icons_truekeys.gfx` is next to the patched exe. `truekeys.log` says
+*library: … loaded* when it found it.
+
+</details>
+
+<details>
+<summary><b>The patcher says "not the supported build"</b></summary>
+
+&nbsp;
+
+**Cause.** Your `game.exe` is a different version.
+
+**Fix.** Only the build with the SHA-256 under [Supported build](#supported-build) works.
+
+</details>
+
+<details>
+<summary><b>No <code>truekeys.log</code> appears next to the game</b></summary>
+
+&nbsp;
+
+**Cause.** The original exe was launched, not the patched copy.
+
+**Fix.** Launch `game_truekeys.exe` (your exe's name plus `_truekeys`).
+
+</details>
 
 ## How it works
 
@@ -471,6 +314,7 @@ assets/kenney     Kenney "Input Prompts" pictures used for controller buttons
 config/           default truekeys.ini
 docs/             the control map page (GitHub Pages) and the README images
 data/actions.tsv  the game's action table: index, name hash, name (where used)
+patches/          host patches (see Troubleshooting)
 ```
 
 ## License
