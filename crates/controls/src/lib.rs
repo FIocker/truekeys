@@ -248,7 +248,7 @@ mod game {
         kb_dev: u8,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
-        key_taps: Vec<(u16, u64)>,
+        key_taps: Vec<(u16, u64, u64)>,
         native_warned: alloc::collections::BTreeSet<usize>,
         copied: BTreeMap<usize, (usize, [u32; 4])>,
         /// Rebound actions: id -> (address of the binding source, original value).
@@ -275,9 +275,9 @@ mod game {
         keys: Vec<u16>,
         down: BTreeMap<u16, bool>,
         presses: BTreeMap<u16, Press>,
-        /// tap targets running: (action id, value, until ms) / (pad input, until).
-        taps: Vec<(usize, f32, u64)>,
-        pad_taps: Vec<(Pad, u64)>,
+        /// tap targets running: (action id, value, from ms, until ms) / (pad input, from, until).
+        taps: Vec<(usize, f32, u64, u64)>,
+        pad_taps: Vec<(Pad, u64, u64)>,
         /// Mouse wheel: key held until (ms).
         wheel_until: [u64; 2],
         wheel_queue: i32,
@@ -1333,24 +1333,28 @@ mod game {
                     new_presses.push((code, targets.to_vec()));
                 }
                 for t in targets {
+                    let (on, off) = match t.window {
+                        (0, 0) => (now, now + k.cfg.tap_ms),
+                        (from, to) => (now + u64::from(from), now + u64::from(to)),
+                    };
                     match (&t.what, t.tap) {
                         (What::Action(_, Some(id), v), false) => *values.entry(*id).or_insert(0.0) += *v,
-                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, *v, now + k.cfg.tap_ms)),
+                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, *v, on, off)),
                         (What::Pad(p), false) => pad(*p, &mut buttons, &mut lt, &mut rt, &mut stick),
-                        (What::Pad(p), true) if pressed => k.pad_taps.push((*p, now + k.cfg.tap_ms)),
+                        (What::Pad(p), true) if pressed => k.pad_taps.push((*p, on, off)),
                         (What::Key(c), false) => virt.push(*c),
-                        (What::Key(c), true) if pressed => k.key_taps.push((*c, now + k.cfg.tap_ms)),
+                        (What::Key(c), true) if pressed => k.key_taps.push((*c, on, off)),
                         _ => {}
                     }
                 }
             }
         }
         let wheel_held = buttons & (1 << 2) != 0 || wheel_key;
-        k.taps.retain(|&(_, _, until)| now < until);
-        k.pad_taps.retain(|&(_, until)| now < until);
-        k.key_taps.retain(|&(_, until)| now < until);
+        k.taps.retain(|&(_, _, _, until)| now < until);
+        k.pad_taps.retain(|&(_, _, until)| now < until);
+        k.key_taps.retain(|&(_, _, until)| now < until);
         if enabled {
-            virt.extend(k.key_taps.iter().map(|&(c, _)| c));
+            virt.extend(k.key_taps.iter().filter(|&&(_, on, _)| now >= on).map(|&(c, _, _)| c));
             // Native mouse buttons: the game's keyboard device doesn't see them, so the mod
             // presses their codes for it.
             for &c in &held {
@@ -1378,11 +1382,15 @@ mod game {
             k.virt_down = virt;
         }
         if enabled {
-            for &(id, v, _) in &k.taps {
-                *values.entry(id).or_insert(0.0) += v;
+            for &(id, v, on, _) in &k.taps {
+                if now >= on {
+                    *values.entry(id).or_insert(0.0) += v;
+                }
             }
-            for &(p, _) in &k.pad_taps {
-                pad(p, &mut buttons, &mut lt, &mut rt, &mut stick);
+            for &(p, on, _) in &k.pad_taps {
+                if now >= on {
+                    pad(p, &mut buttons, &mut lt, &mut rt, &mut stick);
+                }
             }
         }
 

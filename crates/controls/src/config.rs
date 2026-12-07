@@ -15,6 +15,7 @@
 //! W = @LS_UP                # key = targets
 //! Space = JUMP DIVE_ASCEND
 //! H = tap:OPEN_WHEEL_MENU   # on for tap_ms from the press, however long the key is held
+//! J = tap(0-300):A tap(200-320):B   # timed: on from..to ms after the press
 //! LShift =                  # empty: the key does nothing here (parents are not asked)
 //!
 //! [car : vehicle]           # parent named after the colon; `: -` for none
@@ -23,7 +24,7 @@
 //! Targets: `ACTION` (the game's `INPUT_` name without the prefix; value 1), `ACTION*v` (value v,
 //! e.g. `MOVE_UD*-1`), `@GROUP`, `pad:BUTTON` (the old way: presses a pad input; `A B X Y LB RB
 //! LS RS UP DOWN LEFT RIGHT MENU VIEW LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT`), any of them after
-//! `tap:`. Values of one action from several keys add up (W and S cancel out).
+//! `tap:` or `tap(from-to):`. Values of one action from several keys add up (W and S cancel out).
 //!
 //! Lookup for a key: the [aim] section first while the aim key is held on foot, then the state's section
 //! and its parents. The first section that names the key decides. A state without a section of
@@ -60,6 +61,8 @@ pub enum What {
 pub struct Target {
     pub what: What,
     pub tap: bool,
+    /// `tap(from-to):` ms after the press; (0, 0) = `tap:` (from the press for tap_ms).
+    pub window: (u32, u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -276,9 +279,18 @@ pub fn is_mouse_button(code: u16) -> bool {
 }
 
 fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Target>) -> Result<(), String> {
-    let (tap, word) = match word.strip_prefix("tap:") {
-        Some(w) => (true, w),
-        None => (false, word),
+    let (tap, window, word) = if let Some(w) = word.strip_prefix("tap:") {
+        (true, (0, 0), w)
+    } else if let Some((times, w)) = word.strip_prefix("tap(").and_then(|r| r.split_once("):")) {
+        let bad = || alloc::format!("bad tap times in {word} (tap(from-to): in ms, from < to)");
+        let (from, to) = times.split_once('-').ok_or_else(bad)?;
+        let (from, to) = (from.trim().parse::<u32>().map_err(|_| bad())?, to.trim().parse::<u32>().map_err(|_| bad())?);
+        if from >= to {
+            return Err(bad());
+        }
+        (true, (from, to), w)
+    } else {
+        (false, (0, 0), word)
     };
     if let Some(g) = word.strip_prefix('@') {
         let list = groups
@@ -286,13 +298,13 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
             .find(|(n, _)| n.eq_ignore_ascii_case(g))
             .ok_or_else(|| alloc::format!("unknown group @{g}"))?;
         for t in &list.1 {
-            out.push(Target { what: t.what.clone(), tap: tap || t.tap });
+            out.push(Target { what: t.what.clone(), tap: tap || t.tap, window: if tap { window } else { t.window } });
         }
         return Ok(());
     }
     if let Some(kname) = word.strip_prefix("key:") {
         let code = key_code(kname).ok_or_else(|| alloc::format!("unknown key {kname}"))?;
-        out.push(Target { what: What::Key(code), tap });
+        out.push(Target { what: What::Key(code), tap, window });
         return Ok(());
     }
     if let Some(p) = word.strip_prefix("pad:") {
@@ -300,7 +312,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(p))
             .ok_or_else(|| alloc::format!("unknown pad input {p}"))?;
-        out.push(Target { what: What::Pad(pad.1), tap });
+        out.push(Target { what: What::Pad(pad.1), tap, window });
         return Ok(());
     }
     let (name, value) = match word.split_once('*') {
@@ -311,7 +323,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(alloc::format!("bad action name {word}"));
     }
-    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap });
+    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap, window });
     Ok(())
 }
 
@@ -744,6 +756,18 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert_eq!(notes.len(), 3, "{notes:?}");
         let foot = c.chain("foot", false);
         assert_eq!(c.lookup(&foot, 0x20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn timed_taps_parse() {
+        let (c, notes) = Config::parse("[car]\nPeriod = tap(0-700):JUMP tap(450-570):DIVE tap:JUMP\n");
+        assert!(notes.is_empty(), "{notes:?}");
+        let t = c.lookup(&c.chain("car", false), key_code("Period").unwrap()).unwrap();
+        assert_eq!((t[0].tap, t[0].window, &t[0].what), (true, (0, 700), &What::Action("JUMP".into(), None, 1.0)));
+        assert_eq!((t[1].tap, t[1].window), (true, (450, 570)));
+        assert_eq!((t[2].tap, t[2].window), (true, (0, 0)));
+        let (_, notes) = Config::parse("[car]\nPeriod = tap(500-400):JUMP tap(x-1):JUMP tap(1-2:JUMP\n");
+        assert_eq!(notes.len(), 3, "{notes:?}"); // one note per bad word
     }
 
     #[test]
