@@ -9,7 +9,8 @@
 //! The vehicle / radio menu works the same way: it opens and stays open while a hidden mapping on
 //! the D-pad's left (0x3003) holds. Those are rebound to a spare key, F15 (RADIOMAP), which
 //! the default file toggles with Q in vehicles and holds with the left arrow. Hidden mappings on
-//! only the D-pad's up or down (the menu's rail) go to the up / down arrows (DPADMAP).
+//! only the D-pad's up, down or right (the menu's rail, door and safe keypads) go to the up / down /
+//! right arrows (DPADMAP).
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -25,9 +26,9 @@ const CALLS: [u32; 12] = [
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// The sources whose mappings are caught: LB (the wheel), L3 and R3 (focus mode's combo), the
-/// D-pad's left (the vehicle / radio menu), up and down (that menu's Vehicle / Radio / On Demand
-/// rail).
-const WATCH: [u32; 6] = [0x3008, 0x300A, 0x300D, 0x3003, 0x3000, 0x3002];
+/// D-pad's left (the vehicle / radio menu), up, down and right (that menu's rail, the keypads'
+/// buttons).
+const WATCH: [u32; 7] = [0x3008, 0x300A, 0x300D, 0x3003, 0x3000, 0x3002, 0x3001];
 
 type Lookup = unsafe extern "system" fn(*mut u8, *mut u8, *const u32) -> u64;
 

@@ -138,6 +138,9 @@ pub struct Config {
     /// own keyboard / mouse to controller mapping, or a controller) is dropped, so keys act only
     /// as truekeys.ini says. `keep`: the host's pad counts too.
     pub host_pad_ignored: bool,
+    /// `log_reads = on`: the run log says which actions the game starts / stops reading (finding
+    /// what a new screen or minigame listens to).
+    pub log_reads: bool,
     /// The world map: W A S D pan speed (screen pixels per second).
     pub map_pan_speed: f32,
     /// The world map's cursor: screen pixels per mouse count (at 1920 x 1080).
@@ -170,7 +173,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, map_pan_speed: 600.0, map_cursor_speed: 1.0, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, map_pan_speed: 600.0, map_cursor_speed: 1.0, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -509,6 +512,13 @@ impl Config {
                 match key {
                     "map_pan_speed" => self.map_pan_speed = v,
                     _ => self.map_cursor_speed = v,
+                }
+            }
+            "log_reads" => {
+                self.log_reads = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(alloc::format!("log_reads: expected on or off, not {value}")),
                 }
             }
             "host_pad" => {

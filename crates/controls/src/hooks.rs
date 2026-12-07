@@ -222,6 +222,9 @@ unsafe fn row(count: u32, rows: *const Row, index: u32, state: *const u8, counte
         return original;
     }
     minigame_seen(state as usize);
+    if core::ptr::eq(counter, &READ_NOW) && learn::LOG_READS.load(Ordering::Relaxed) != 0 {
+        learn::read(state as usize);
+    }
     if core::ptr::eq(counter, &READ_NOW) && original.cast::<u32>().add(1).read_unaligned() & 0x7FFF_FFFF != 0 {
         learn::hit(state as usize);
         let src = original.cast::<u32>().read_unaligned();
@@ -311,6 +314,16 @@ pub mod learn {
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     pub static HITS: [AtomicU32; ACTIONS] = [ZERO; ACTIONS];
+    /// `log_reads`: the frame each action's current value was last read in (by anything).
+    pub static READ: [AtomicU32; ACTIONS] = [ZERO; ACTIONS];
+    pub static LOG_READS: AtomicU32 = AtomicU32::new(0);
+
+    #[inline]
+    pub fn read(state: usize) {
+        if let Some(id) = id_of(state) {
+            READ[id].store(frame(), Ordering::Relaxed);
+        }
+    }
     pub static LAST: [AtomicU32; ACTIONS] = [ZERO; ACTIONS];
     static FRAME: AtomicU32 = AtomicU32::new(1);
 

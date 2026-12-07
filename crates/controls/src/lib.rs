@@ -255,6 +255,9 @@ mod game {
         map_button: bool,
         map_moved: i32,
         map_dragging: bool,
+        /// `log_reads`: the actions read lately (by id), when they were last compared.
+        reads_seen: Vec<bool>,
+        reads_check_at: u64,
         native_warned: alloc::collections::BTreeSet<usize>,
         copied: BTreeMap<usize, (usize, [u32; 4])>,
         /// Rebound actions: id -> (address of the binding source, original value).
@@ -713,6 +716,7 @@ mod game {
                         let only_left = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3003);
                         let only_up = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3000);
                         let only_down = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3002);
+                        let only_right = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3001);
                         let (tag, key) = if only_lb {
                             ("WHEELMAP", wheel_key)
                         } else if focus {
@@ -723,6 +727,8 @@ mod game {
                             ("DPADMAP", Some(0x26u16))
                         } else if only_down {
                             ("DPADMAP", Some(0x28u16))
+                        } else if only_right {
+                            ("DPADMAP", Some(0x27u16))
                         } else {
                             ("LOOKUP", None)
                         };
@@ -756,6 +762,38 @@ mod game {
                 // player gets in, after the start-up walk. A rebound mapping no longer holds a
                 // watched source, so the hook passes it straight through from then on.
             }
+        }
+        // `log_reads`: which actions the game starts / stops reading (twice a second).
+        hooks::learn::LOG_READS.store(k.cfg.log_reads as u32, Ordering::Relaxed);
+        if k.cfg.log_reads && now >= k.reads_check_at {
+            k.reads_check_at = now + 500;
+            let frame = hooks::learn::frame();
+            let now_read: Vec<bool> = (0..hooks::ACTIONS)
+                .map(|id| {
+                    let at = hooks::learn::READ[id].load(Ordering::Relaxed);
+                    at != 0 && frame.wrapping_sub(at) <= 20
+                })
+                .collect();
+            if k.reads_seen.len() == now_read.len() {
+                let names = |want: bool| -> Vec<String> {
+                    (0..now_read.len()).filter(|&i| now_read[i] == want && k.reads_seen[i] != want).map(table_name).collect()
+                };
+                let (started, stopped) = (names(true), names(false));
+                if !started.is_empty() || !stopped.is_empty() {
+                    let l = alloc::format!(
+                        "READS in {}: started {} | stopped {}",
+                        k.state,
+                        if started.is_empty() { String::from("-") } else { started.join(" ") },
+                        if stopped.is_empty() { String::from("-") } else { stopped.join(" ") }
+                    );
+                    k.log.line(&l);
+                }
+            } else {
+                let all: Vec<String> = (0..now_read.len()).filter(|&i| now_read[i]).map(table_name).collect();
+                let l = alloc::format!("READS in {}: {}", k.state, all.join(" "));
+                k.log.line(&l);
+            }
+            k.reads_seen = now_read;
         }
         if now >= k.cfg_check_at {
             k.cfg_check_at = now + 1000;
@@ -2255,6 +2293,8 @@ mod game {
                 map_button: false,
                 map_moved: 0,
                 map_dragging: false,
+                reads_seen: Vec::new(),
+                reads_check_at: 0,
                 stamp_delta: None,
                         learn_map_state: "",
                 taps: Vec::new(),
