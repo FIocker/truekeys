@@ -68,7 +68,9 @@ h1 { font-family: var(--display); font-size: clamp(26px, 4vw, 38px); margin: 0; 
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
-.board-scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+.board-scroll { overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
+/* The board keeps its drawn size and is scaled down to the panel's width (fit(), below). */
+.board-scroll > .board { transform-origin: top left; }
 .board { display: flex; gap: 26px; padding: 22px; width: max-content; align-items: flex-start; }
 .kb { display: flex; gap: 14px; }
 .block { display: flex; flex-direction: column; gap: 5px; }
@@ -82,7 +84,7 @@ h1 { font-family: var(--display); font-size: clamp(26px, 4vw, 38px); margin: 0; 
 }
 .key.blank { visibility: hidden; }
 .key b { font-size: 11px; font-weight: 700; line-height: 1; }
-.key em { font-style: normal; font-family: var(--body); font-size: 9.5px; font-weight: 600; line-height: 1.1; color: var(--fg); }
+.key em { display: block; font-style: normal; font-family: var(--body); font-size: 9.5px; font-weight: 600; line-height: 1.1; color: var(--fg); }
 .key.on { background: var(--cap); color: var(--fg); border-color: var(--cat); box-shadow: inset 0 -3px 0 var(--cat); }
 .key.on b { color: var(--cat); }
 .mouse { display: flex; flex-direction: column; align-items: center; gap: 10px; }
@@ -103,7 +105,7 @@ h1 { font-family: var(--display); font-size: clamp(26px, 4vw, 38px); margin: 0; 
 body.shot { padding-block: 26px; }
 body.shot .lede, body.shot .tabs, body.shot .lists, body.shot .foot { display: none; }
 body.shot .wrap { max-width: none; width: max-content; gap: 16px; }
-body.shot .board-scroll { overflow: visible; }
+body.shot .board-scroll { overflow: visible; height: auto !important; }
 body.shot h1 { font-size: 30px; }
 .site-link { color: var(--accent); }
 </style>
@@ -225,9 +227,9 @@ S.wheel = {
 S.car = {
   name: "Car & motorbike", note: "Driving any land vehicle. Bicycles and boats add a few keys (see their tabs).",
   keys: {
-    W: ["Accelerate", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
+    W: ["Drive", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
     Space: ["Handbrake", "vehicle"], LShift: ["Lean forward (bike)", "vehicle"], LCtrl: ["Lean back (bike)", "vehicle"],
-    F: ["Exit vehicle", "action"], E: ["Horn", "vehicle"], H: ["Headlights", "vehicle"], X: ["Duck", "vehicle"], B: ["Boost", "vehicle"],
+    F: ["Exit vehicle", "action"], E: ["Horn", "vehicle"], H: ["Lights", "vehicle"], X: ["Duck", "vehicle"], B: ["Boost", "vehicle"],
     R: ["Vehicle melee / reload", "combat"], Tab: ["Weapon wheel (hold)", "combat"],
     Period: ["Next radio station", "menu"], Comma: ["Previous radio station", "menu"],
     Left: ["Indicator left", "vehicle"], Right: ["Indicator right", "vehicle"],
@@ -318,7 +320,8 @@ function block(rows) {
   return b;
 }
 const kb = document.getElementById("kb");
-kb.append(block(MAIN), block(NAV), block(PAD));
+const padBlock = block(PAD);
+kb.append(block(MAIN), block(NAV), padBlock);
 
 const legend = document.getElementById("legend");
 for (const [c, v] of Object.entries(CATS)) {
@@ -347,6 +350,12 @@ function show(id) {
     if (b) {
       k.classList.add("on"); k.style.setProperty("--cat", CATS[b[1]].color); em.textContent = b[0];
       k.title = `${k.firstChild.textContent}: ${b[0]}`;
+      // Shrink a label that doesn't fit its key.
+      em.style.fontSize = "";
+      let size = parseFloat(getComputedStyle(em).fontSize);
+      while ((em.scrollWidth > em.clientWidth + 0.5 || em.scrollHeight > 36) && size > 6.5) {
+        size -= 0.5; em.style.fontSize = size + "px";
+      }
     } else {
       k.classList.remove("on"); k.style.removeProperty("--cat"); em.textContent = ""; k.removeAttribute("title");
     }
@@ -395,8 +404,23 @@ function show(id) {
     g.append(ul); lists.append(g);
   }
   try { localStorage.setItem("truekeys-state", id); } catch (e) {}
+  current = id;
+  fit(st);
 }
 
+// The numpad shows only in states that use it; the board scales down to fit the panel.
+function fit(st) {
+  padBlock.style.display = Object.keys(st.keys).some(k => k.startsWith("Num")) ? "" : "none";
+  const board = document.querySelector(".board"), box = document.querySelector(".board-scroll");
+  board.style.transform = "none";
+  box.style.height = "";
+  if (document.body.classList.contains("shot")) return;
+  const k = Math.min(1, (box.clientWidth - 2) / board.offsetWidth);
+  board.style.transform = k < 1 ? `scale(${k})` : "none";
+  box.style.height = Math.ceil(board.offsetHeight * k) + 2 + "px";
+}
+let current = null;
+window.addEventListener("resize", () => { if (current) fit(S[current]); });
 // #<state> opens that state; #shot-<state>[-dark] is the capture layout for README images.
 function fromHash() {
   const h = location.hash.slice(1);
