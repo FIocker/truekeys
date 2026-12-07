@@ -55,6 +55,8 @@ pub enum What {
     Pad(Pad),
     /// A key pressed in the game's own input queue (an alias for a [native] key).
     Key(u16),
+    /// `layer:name`: while on, the section `[name]` is looked at first.
+    Layer(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +65,8 @@ pub struct Target {
     pub tap: bool,
     /// `tap(from-to):` ms after the press; (0, 0) = `tap:` (from the press for tap_ms).
     pub window: (u32, u32),
+    /// `toggle:`: one press turns it on, the next off (off too when the player's state changes).
+    pub toggle: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -279,6 +283,24 @@ pub fn is_mouse_button(code: u16) -> bool {
 }
 
 fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Target>) -> Result<(), String> {
+    if let Some(w) = word.strip_prefix("toggle:") {
+        if w.starts_with("tap") || w.starts_with("toggle:") {
+            return Err(alloc::format!("toggle: and tap: don't combine ({word})"));
+        }
+        let start = out.len();
+        parse_target(w, groups, out)?;
+        for t in &mut out[start..] {
+            t.toggle = true;
+        }
+        return Ok(());
+    }
+    if let Some(name) = word.strip_prefix("layer:") {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+            return Err(alloc::format!("bad layer name in {word}"));
+        }
+        out.push(Target { what: What::Layer(name.to_ascii_lowercase()), tap: false, window: (0, 0), toggle: false });
+        return Ok(());
+    }
     let (tap, window, word) = if let Some(w) = word.strip_prefix("tap:") {
         (true, (0, 0), w)
     } else if let Some((times, w)) = word.strip_prefix("tap(").and_then(|r| r.split_once("):")) {
@@ -298,13 +320,13 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
             .find(|(n, _)| n.eq_ignore_ascii_case(g))
             .ok_or_else(|| alloc::format!("unknown group @{g}"))?;
         for t in &list.1 {
-            out.push(Target { what: t.what.clone(), tap: tap || t.tap, window: if tap { window } else { t.window } });
+            out.push(Target { what: t.what.clone(), tap: tap || t.tap, window: if tap { window } else { t.window }, toggle: t.toggle });
         }
         return Ok(());
     }
     if let Some(kname) = word.strip_prefix("key:") {
         let code = key_code(kname).ok_or_else(|| alloc::format!("unknown key {kname}"))?;
-        out.push(Target { what: What::Key(code), tap, window });
+        out.push(Target { what: What::Key(code), tap, window, toggle: false });
         return Ok(());
     }
     if let Some(p) = word.strip_prefix("pad:") {
@@ -312,7 +334,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(p))
             .ok_or_else(|| alloc::format!("unknown pad input {p}"))?;
-        out.push(Target { what: What::Pad(pad.1), tap, window });
+        out.push(Target { what: What::Pad(pad.1), tap, window, toggle: false });
         return Ok(());
     }
     let (name, value) = match word.split_once('*') {
@@ -323,7 +345,7 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(alloc::format!("bad action name {word}"));
     }
-    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap, window });
+    out.push(Target { what: What::Action(name.to_ascii_uppercase(), None, value), tap, window, toggle: false });
     Ok(())
 }
 
@@ -609,13 +631,27 @@ impl Config {
         chain
     }
 
+    /// Whether the section `name` binds `key` itself.
+    pub fn binds_in(&self, name: &str, key: u16) -> bool {
+        self.index(name).is_some_and(|i| self.sections[i].binds.iter().any(|(c, _)| *c == key))
+    }
+
+    /// `chain` with the section `name` in front (a `layer:` that is on), if the file has one.
+    pub fn with_layer(&self, mut chain: Vec<usize>, name: &str) -> Vec<usize> {
+        if let Some(i) = self.index(name) {
+            chain.retain(|&c| c != i);
+            chain.insert(0, i);
+        }
+        chain
+    }
+
     /// Whether `targets` hold the pad's LB (the weapon wheel button) while the key is down.
     pub fn holds_wheel(targets: &[Target]) -> bool {
         targets.iter().any(|t| {
             !t.tap
                 && match &t.what {
                     What::Pad(p) => *p == Pad::Button(0x2),
-                    What::Key(_) => false,
+                    What::Key(_) | What::Layer(_) => false,
                     What::Action(n, _, _) => n == "OPEN_WHEEL_MENU",
                 }
         })
@@ -768,6 +804,20 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert_eq!((t[2].tap, t[2].window), (true, (0, 0)));
         let (_, notes) = Config::parse("[car]\nPeriod = tap(500-400):JUMP tap(x-1):JUMP tap(1-2:JUMP\n");
         assert_eq!(notes.len(), 3, "{notes:?}"); // one note per bad word
+    }
+
+    #[test]
+    fn toggle_and_layer_parse() {
+        let (c, notes) = Config::parse("[car]\nQ = toggle:key:F15 toggle:layer:radio\n[radio : -]\nMouse1 = JUMP\n");
+        assert!(notes.is_empty(), "{notes:?}");
+        let t = c.lookup(&c.chain("car", false), key_code("Q").unwrap()).unwrap();
+        assert_eq!((&t[0].what, t[0].toggle, t[0].tap), (&What::Key(0x7E), true, false));
+        assert_eq!((&t[1].what, t[1].toggle), (&What::Layer("radio".into()), true));
+        let chain = c.with_layer(c.chain("car", false), "radio");
+        assert!(c.lookup(&chain, 0x01).is_some());
+        assert!(c.lookup(&c.chain("car", false), 0x01).is_none());
+        let (_, notes) = Config::parse("[car]\nQ = toggle:tap:JUMP layer:\n");
+        assert_eq!(notes.len(), 2, "{notes:?}");
     }
 
     #[test]

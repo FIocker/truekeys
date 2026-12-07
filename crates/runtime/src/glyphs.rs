@@ -45,7 +45,13 @@ const UI_MARK_DIRTY: u32 = 0x0076_C100;
 /// game finds none (tools/build_icon_library.py EXTRA):
 /// - `INPUTHC_0x11e33690`: the weapon wheel's item style switch (D-pad up / down; the scroll
 ///   wheel in [wheel]) -> the scroll wheel.
-const GROUP_ICONS: &[(&str, u32)] = &[("INPUTHC_0x11e33690", 2000)];
+const GROUP_ICONS: &[(&str, u32)] = &[("INPUTHC_0x11e33690", SCROLL_ICON)];
+/// The scroll wheel picture (tools/build_icon_library.py EXTRA 2000).
+const SCROLL_ICON: u32 = 2000;
+/// The right button held + the wheel (EXTRA 2001).
+const RIGHT_SCROLL_ICON: u32 = 2001;
+/// (action a prompt asks for, the action the ini binds for that input in a layer).
+const SAME_INPUT: &[(&str, &str)] = &[("GAME_MENU_RIGHT_AXIS_Y", "HUD_QUICK_SELECT_RIGHT_AXIS_Y")];
 
 /// The icon for a group token, if it has one.
 fn group_icon(text: &str) -> Option<u32> {
@@ -343,6 +349,26 @@ fn log_unknown(token: &str, site: &str, found: impl core::fmt::Display) {
 /// The keycap icon for `action` in the current state (None: no key, or no keycap for it).
 fn keycap_for(st: &mut State, action: &str, token: &str) -> Option<u32> {
     let state = st.state;
+    // A `layer:` section that is on (the radio menu's [radio]) decides first; a wheel notch there
+    // shows the scroll wheel picture. Not cached: layers come and go.
+    let layers: Vec<&str> = st.cfg.sections.iter().map(|s| s.name.as_str()).filter(|n| truekeys_controls::runtime::layer_on(n)).collect();
+    if !layers.is_empty() {
+        // A prompt asking for another name of the same input (the radio menu's rail asks for
+        // the menu-wide right stick; the ini binds the quick-select one).
+        let same = SAME_INPUT.iter().find(|(asked, _)| *asked == action).map_or(action, |&(_, bound)| bound);
+        if let Some((held, key)) = icons::nested_layer_key_for_action(&st.cfg, &layers, same) {
+            if held == 0x02 && (key == crate::config::WHEEL_UP || key == crate::config::WHEEL_DOWN) {
+                return Some(RIGHT_SCROLL_ICON);
+            }
+        }
+    }
+    if let Some(key) = icons::layer_key_for_action(&st.cfg, &layers, action) {
+        return if key == crate::config::WHEEL_UP || key == crate::config::WHEEL_DOWN {
+            Some(SCROLL_ICON)
+        } else {
+            st.keycaps.iter().position(|&c| c == key).map(|i| icons::KEYCAP_BASE + i as u32)
+        };
+    }
     if let Some(&c) = st.caps.get(&(String::from(action), state)) {
         return c;
     }

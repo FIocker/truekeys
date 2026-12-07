@@ -50,6 +50,7 @@ STICKS = [12, 13, 14, 15, 17, 18, 19, 20, 58, 21, 22, 23, 24, 26, 27, 28, 29, 59
 # "Keyboard & Mouse/Default" pictures. The runtime gives these to the tokens it knows them for.
 EXTRA = {
     2000: 'mouse_scroll_vertical',   # the scroll wheel (the weapon wheel's item style switch)
+    2001: ('mouse_right', 'mouse_scroll'),   # right button held + wheel (the radio menu's rail)
 }
 # Every icon number the game's library has (Main's statics), in order.
 GAME_ICONS = sorted(list(PAD) + STICKS)
@@ -81,6 +82,21 @@ def bigger(im, scale=1.2):
     part = part.resize((max(1, round(part.width * f)), max(1, round(part.height * f))), Image.LANCZOS)
     out = Image.new('RGBA', im.size, (0, 0, 0, 0))
     out.alpha_composite(part, ((im.width - part.width) // 2, (im.height - part.height) // 2))
+    return out
+
+
+def lit(*ims):
+    """Kenney mouse pictures of the same mouse, each with one part lit (red): one mouse with all
+    those parts lit (e.g. right button + wheel)."""
+    out = ims[0].copy()
+    px = out.load()
+    for im in ims[1:]:
+        src = im.load()
+        for y in range(min(out.height, im.height)):
+            for x in range(min(out.width, im.width)):
+                r, g, _, a = src[x, y]
+                if a > 0 and r > 150 and g < 120:
+                    px[x, y] = src[x, y]
     return out
 
 
@@ -118,7 +134,11 @@ def pictures(glyphs, pack):
         out.append((n, fit(Image.open(path)), f'stick (keyboard & mouse) sticks/{n}.png'))
     keyboard = os.path.join(pack, 'Keyboard & Mouse')
     for n, name in EXTRA.items():
-        img = Image.open(os.path.join(keyboard, name + '.png')).convert('RGBA')
+        if isinstance(name, tuple):
+            img = lit(*(Image.open(os.path.join(keyboard, part + '.png')).convert('RGBA') for part in name))
+            name = ' + '.join(name)
+        else:
+            img = Image.open(os.path.join(keyboard, name + '.png')).convert('RGBA')
         out.append((n, fit(bigger(solid(img))), f'Kenney Keyboard & Mouse {name}'))
     for i, name in enumerate(glyph_order(glyphs)):
         out.append((KEYCAP_BASE + i, fit(Image.open(os.path.join(glyphs, f'{name}.png'))), f'keycap {name}'))

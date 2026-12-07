@@ -225,16 +225,25 @@ S.wheel = {
   mouse: { lmb: ["Equip hovered item", "combat"], rmb: ["Weapons / items view", "menu"], mmb: ["—", ""], wheel: ["Worn item style", "action"], move: ["Point at a slot", "menu"] },
 };
 S.car = {
-  name: "Car & motorbike", note: "Driving any land vehicle. Bicycles and boats add a few keys (see their tabs).",
+  name: "Car & motorbike", note: "Driving any land vehicle. Q opens the radio menu and keeps it open while you drive; the mouse works it. Bicycles and boats add a few keys (see their tabs).",
   keys: {
     W: ["Drive", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
     Space: ["Handbrake", "vehicle"], LShift: ["Lean forward (bike)", "vehicle"], LCtrl: ["Lean back (bike)", "vehicle"],
     F: ["Exit vehicle", "action"], E: ["Horn", "vehicle"], H: ["Lights", "vehicle"], X: ["Duck", "vehicle"], B: ["Boost", "vehicle"],
-    R: ["Vehicle melee / reload", "combat"], Tab: ["Weapon wheel (hold)", "combat"],
+    R: ["Vehicle melee / reload", "combat"], Tab: ["Weapon wheel (hold)", "combat"], Q: ["Radio menu (open / close)", "menu"],
     Left: ["Indicator left", "vehicle"], Right: ["Indicator right", "vehicle"],
     C: ["Look behind", "camera"], V: ["Camera view", "camera"], N: ["Phone", "menu"], M: ["Map", "menu"], Esc: ["Pause", "menu"],
   },
-  mouse: { lmb: ["Shoot / radio menu: on-off", "combat"], rmb: ["Aim", "combat"], mmb: ["Look behind", "camera"], wheel: ["Vehicle weapon / radio menu: station", "combat"], move: ["Look around", "camera"] },
+  mouse: { lmb: ["Shoot / radio menu: on-off", "combat"], rmb: ["Aim / radio menu: hold + wheel = tabs", "combat"], mmb: ["Look behind", "camera"], wheel: ["Vehicle weapon / radio menu: station", "combat"], move: ["Look around", "camera"] },
+};
+S.radio = {
+  name: "Radio menu", note: "In a car: Q opens it and it stays open while you drive (WASD still steer); Q again or getting out closes it. The mouse works it, without shooting or aiming.",
+  keys: {
+    Q: ["Close the radio menu", "menu"],
+    W: ["Drive", "vehicle"], S: ["Brake / reverse", "vehicle"], A: ["Steer left", "vehicle"], D: ["Steer right", "vehicle"],
+    Space: ["Handbrake", "vehicle"],
+  },
+  mouse: { lmb: ["Radio on / off", "menu"], rmb: ["Hold + wheel: Vehicle / Radio / On Demand", "menu"], mmb: ["—", ""], wheel: ["Previous / next station", "menu"], move: ["Look around", "camera"] },
 };
 S.bicycle = {
   name: "Bicycle", note: "On top of the car layout.",
@@ -293,7 +302,7 @@ S.menu = {
   },
   mouse: { lmb: ["Accept / set waypoint", "menu"], rmb: ["Back", "menu"], mmb: ["—", ""], wheel: ["Zoom map", "camera"], move: ["Pointer / drag map", "menu"] },
 };
-const ORDER = ["foot", "aim", "wheel", "car", "bicycle", "boat", "air", "parachute", "lockpick", "menu"];
+const ORDER = ["foot", "aim", "wheel", "car", "radio", "bicycle", "boat", "air", "parachute", "lockpick", "menu"];
 
 const NAMES = { LShift: "L Shift", RShift: "R Shift", LCtrl: "L Ctrl", RCtrl: "R Ctrl", CapsLock: "Caps Lock", PageUp: "Page Up", PageDown: "Page Down", Up: "↑", Down: "↓", Left: "←", Right: "→", Period: ".", Comma: ",", Num4: "Num 4", Num5: "Num 5", Num6: "Num 6", Num7: "Num 7", Num8: "Num 8", Num9: "Num 9", Delete: "Del", Backspace: "Backspace" };
 
