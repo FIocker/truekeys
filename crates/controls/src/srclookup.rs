@@ -5,6 +5,11 @@
 //! over a context's mappings (0x1401D6800) looks up each mapping's sources with the mapping slot in
 //! r12. The 12 call sites are passed straight through; a lookup of LB from that walk records the
 //! mapping, which the mod then rebinds to the wheel's native key (WHEELMAP lines).
+//!
+//! The vehicle / radio menu works the same way: it opens and stays open while a hidden mapping on
+//! the D-pad's left (0x3003) holds. Those are rebound to a spare key, F15 (RADIOMAP), which
+//! the default file toggles with Q in vehicles and holds with the left arrow. Hidden mappings on
+//! only the D-pad's up or down (the menu's rail) go to the up / down arrows (DPADMAP).
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -19,8 +24,10 @@ const CALLS: [u32; 12] = [
 ];
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The sources whose mappings are caught: LB (the wheel), L3 and R3 (focus mode's combo).
-const WATCH: [u32; 3] = [0x3008, 0x300A, 0x300D];
+/// The sources whose mappings are caught: LB (the wheel), L3 and R3 (focus mode's combo), the
+/// D-pad's left (the vehicle / radio menu), up and down (that menu's Vehicle / Radio / On Demand
+/// rail).
+const WATCH: [u32; 6] = [0x3008, 0x300A, 0x300D, 0x3003, 0x3000, 0x3002];
 
 type Lookup = unsafe extern "system" fn(*mut u8, *mut u8, *const u32) -> u64;
 
@@ -34,8 +41,10 @@ unsafe extern "system" fn stub(_: *mut u8, _: *mut u8, _: *const u32) -> u64 {
 
 /// The caller's r12 at the last lookup.
 static CALLER_R12: AtomicUsize = AtomicUsize::new(0);
-/// Mappings seen holding LB at site 0x1401D688A (the mapping pointers, distinct).
-const MAPS_MAX: usize = 32;
+/// Mappings seen holding a watched source at site 0x1401D688A (the mapping pointers, distinct).
+/// One walk passes well over 32 of them once the D-pad's left is watched: a smaller list dropped the
+/// later ones (the radio menu's among them).
+const MAPS_MAX: usize = 256;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZU: AtomicUsize = AtomicUsize::new(0);
 static LB_MAPPINGS: [AtomicUsize; MAPS_MAX] = [ZU; MAPS_MAX];

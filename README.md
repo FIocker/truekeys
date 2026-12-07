@@ -3,7 +3,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/banner-dark.gif">
-    <img alt="The keyboard and mouse layout changing with the player's state: on foot, aiming, weapon wheel, car, aircraft, parachute, menus" src="docs/img/banner-light.gif" width="100%">
+    <img alt="The keyboard and mouse layout changing with the player's state: on foot, aiming, weapon wheel, car, radio menu, aircraft, parachute, menus" src="docs/img/banner-light.gif" width="100%">
   </picture>
 </p>
 
@@ -109,6 +109,16 @@ Every layout is also on the [interactive control map](https://fivenine.github.io
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/car-dark.png">
   <img alt="Car & motorbike: keyboard and mouse bindings" src="docs/img/car-light.png" width="100%">
+</picture>
+</p>
+</details>
+
+<details>
+<summary><b>Radio menu</b> (Q in a car)</summary>
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/radio-dark.png">
+  <img alt="Radio menu (Q in a car): keyboard and mouse bindings" src="docs/img/radio-light.png" width="100%">
 </picture>
 </p>
 </details>

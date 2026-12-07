@@ -26,8 +26,6 @@ mod config;
 mod hooks;
 #[cfg(not(test))]
 mod srclookup;
-#[cfg(not(test))]
-static LOOKUP_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The native mouse look's call sites are redirected (camera.rs).
 #[cfg(not(test))]
 static LOOK_HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -239,16 +237,16 @@ mod game {
         lbmaps: Vec<(usize, usize, usize)>,
         /// Hidden mappings already looked at: (mapping, its source list then).
         lookup_seen: Vec<(usize, usize)>,
-        /// Rebound: the wheel's LB mapping, focus mode's L3+R3 mapping.
-        caught_wheel: bool,
-        caught_focus: bool,
         mg_was: bool,
         mg_ptr: (f32, f32),
         /// The keyboard device's id (0xFF: not attached).
         kb_dev: u8,
         /// Keys the mod holds down in the game's input queue (key: targets, native mouse buttons).
         virt_down: Vec<u16>,
-        key_taps: Vec<(u16, u64)>,
+        key_taps: Vec<(u16, u64, u64)>,
+        /// Keys whose `toggle:` targets are on (the key, those targets), until pressed again or
+        /// the state changes.
+        toggled: Vec<(u16, Vec<Target>)>,
         native_warned: alloc::collections::BTreeSet<usize>,
         copied: BTreeMap<usize, (usize, [u32; 4])>,
         /// Rebound actions: id -> (address of the binding source, original value).
@@ -275,9 +273,9 @@ mod game {
         keys: Vec<u16>,
         down: BTreeMap<u16, bool>,
         presses: BTreeMap<u16, Press>,
-        /// tap targets running: (action id, value, until ms) / (pad input, until).
-        taps: Vec<(usize, f32, u64)>,
-        pad_taps: Vec<(Pad, u64)>,
+        /// tap targets running: (action id, value, from ms, until ms) / (pad input, from, until).
+        taps: Vec<(usize, f32, u64, u64)>,
+        pad_taps: Vec<(Pad, u64, u64)>,
         /// Mouse wheel: key held until (ms).
         wheel_until: [u64; 2],
         wheel_queue: i32,
@@ -669,6 +667,10 @@ mod game {
             let key_of = |n: &str| k.cfg.keybind.iter().find(|(a, _)| a == n).map(|&(_, c)| c);
             let wheel_key = key_of("OPEN_WHEEL_MENU");
             let focus_key = key_of("SPECIAL_ABILITY");
+            // The D-pad's left: its hidden mappings (the vehicle / radio menu's hold) go to a spare
+            // key, F15, that nothing else is on: the default file toggles it with Q in vehicles
+            // and holds it with the left arrow (key:F15), without the arrow's indicator.
+            let left_key = Some(0x7Eu16);
             if !caught.is_empty() {
                 let base = host::hooks::game_base();
                 for m in caught {
@@ -698,7 +700,22 @@ mod game {
                         }
                         let only_lb = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3008);
                         let focus = srcs.contains(&0x300A) && srcs.contains(&0x300D) && srcs.iter().all(|&v| v == 0x300A || v == 0x300D);
-                        let (tag, key) = if only_lb { ("WHEELMAP", wheel_key) } else if focus { ("FOCUSMAP", focus_key) } else { ("LOOKUP", None) };
+                        let only_left = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3003);
+                        let only_up = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3000);
+                        let only_down = !srcs.is_empty() && srcs.iter().all(|&v| v == 0x3002);
+                        let (tag, key) = if only_lb {
+                            ("WHEELMAP", wheel_key)
+                        } else if focus {
+                            ("FOCUSMAP", focus_key)
+                        } else if only_left {
+                            ("RADIOMAP", left_key)
+                        } else if only_up {
+                            ("DPADMAP", Some(0x26u16))
+                        } else if only_down {
+                            ("DPADMAP", Some(0x28u16))
+                        } else {
+                            ("LOOKUP", None)
+                        };
                         let mut what = String::from("left alone");
                         if let (Some(key), true) = (key, count <= 4 && srcs.len() == count) {
                             let alloc_fn: unsafe extern "system" fn(usize, usize) -> usize = core::mem::transmute(base + 0x04D9_C140);
@@ -719,23 +736,15 @@ mod game {
                                 let mark: unsafe extern "system" fn(usize) = core::mem::transmute(base + 0x01BA_5250);
                                 mark(base + 0x0AB7_7B90);
                                 what = alloc::format!("rebound to {} (native)", config::key_name(key));
-                                if only_lb {
-                                    k.caught_wheel = true;
-                                } else {
-                                    k.caught_focus = true;
-                                }
-                                // Both found: the lookup hook is not needed any more; take it out so
-                                // nothing of it stays in the game's hot input code.
-                                if k.caught_wheel && k.caught_focus && crate::LOOKUP_HOOKED.swap(false, core::sync::atomic::Ordering::AcqRel) {
-                                    hooks::uninstall_lookup(base);
-                                    what.push_str("; lookup hook removed");
-                                }
                             }
                         }
                         alloc::format!("{tag} mapping {m:#x} binding {binding:x} sources {srcs:x?}: {what}")
                     };
                     k.log.line(&line);
                 }
+                // The hook stays: a vehicle's mappings (the radio menu's hold) are made when the
+                // player gets in, after the start-up walk. A rebound mapping no longer holds a
+                // watched source, so the hook passes it straight through from then on.
             }
         }
         if now >= k.cfg_check_at {
@@ -1279,6 +1288,13 @@ mod game {
             k.log.line(&l);
             k.state = state;
             k.kind = kind;
+            if !k.toggled.is_empty() {
+                k.toggled.clear();
+                k.log.line("TOGGLE all off (state changed)");
+            }
+        }
+        if !k.enabled {
+            k.toggled.clear();
         }
         let aim = k.cfg.aim_key.is_some_and(|a| held.contains(&a));
         let mut chain = k.cfg.chain(state, aim);
@@ -1291,6 +1307,37 @@ mod game {
             chain = k.cfg.with_wheel(k.cfg.chain(state, false));
         }
         let aim = aim && !wheel_key;
+        // `layer:` sections: from toggles that are on, then from held keys.
+        let mut layers: Vec<String> = Vec::new();
+        for (_, ts) in &k.toggled {
+            for t in ts {
+                if let What::Layer(n) = &t.what {
+                    layers.push(n.clone());
+                }
+            }
+        }
+        for n in &layers {
+            chain = k.cfg.with_layer(chain, n);
+        }
+        // Held keys' layers, looked up with the toggled ones in front (a layer's key can name
+        // another layer, e.g. [radio] Mouse2 = layer:radio_tabs).
+        let mut held_layers: Vec<String> = Vec::new();
+        for &c in &held {
+            if let Some(ts) = k.cfg.lookup(&chain, c) {
+                for t in ts {
+                    if let (What::Layer(n), false) = (&t.what, t.toggle) {
+                        if !layers.contains(n) && !held_layers.contains(n) {
+                            held_layers.push(n.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for n in &held_layers {
+            chain = k.cfg.with_layer(chain, n);
+        }
+        layers.extend(held_layers);
+        runtime::set_layers(&layers);
         let frame = hooks::learn::next_frame();
         if k.learn_map_state != state {
             k.learn_map_state = state;
@@ -1305,7 +1352,8 @@ mod game {
             hooks::learn::set_map(&map);
             k.learn_map = map;
         }
-        let layer = if wheel_key { "+wheel" } else if aim { "+aim" } else { "" };
+        let layer_names: String = layers.iter().map(|n| alloc::format!("+{n}")).collect();
+        let layer = if wheel_key { String::from("+wheel") } else if aim { String::from("+aim") } else { layer_names };
 
         // Add up what the held keys drive.
         let mut values: BTreeMap<usize, f32> = BTreeMap::new();
@@ -1331,30 +1379,63 @@ mod game {
                 let pressed = !k.down.get(&code).copied().unwrap_or(false);
                 if pressed {
                     new_presses.push((code, targets.to_vec()));
+                    if targets.iter().any(|t| t.toggle) {
+                        if let Some(i) = k.toggled.iter().position(|(c, _)| *c == code) {
+                            k.toggled.remove(i);
+                            let l = alloc::format!("TOGGLE {} off", config::key_name(code));
+                            k.log.line(&l);
+                        } else {
+                            k.toggled.push((code, targets.iter().filter(|t| t.toggle).cloned().collect()));
+                            let l = alloc::format!("TOGGLE {} on", config::key_name(code));
+                            k.log.line(&l);
+                        }
+                    }
                 }
                 for t in targets {
+                    if t.toggle {
+                        continue;
+                    }
+                    let (on, off) = match t.window {
+                        (0, 0) => (now, now + k.cfg.tap_ms),
+                        (from, to) => (now + u64::from(from), now + u64::from(to)),
+                    };
                     match (&t.what, t.tap) {
                         (What::Action(_, Some(id), v), false) => *values.entry(*id).or_insert(0.0) += *v,
-                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, *v, now + k.cfg.tap_ms)),
+                        (What::Action(_, Some(id), v), true) if pressed => k.taps.push((*id, *v, on, off)),
                         (What::Pad(p), false) => pad(*p, &mut buttons, &mut lt, &mut rt, &mut stick),
-                        (What::Pad(p), true) if pressed => k.pad_taps.push((*p, now + k.cfg.tap_ms)),
+                        (What::Pad(p), true) if pressed => k.pad_taps.push((*p, on, off)),
                         (What::Key(c), false) => virt.push(*c),
-                        (What::Key(c), true) if pressed => k.key_taps.push((*c, now + k.cfg.tap_ms)),
+                        (What::Key(c), true) if pressed => k.key_taps.push((*c, on, off)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if enabled {
+            for (_, ts) in &k.toggled {
+                for t in ts {
+                    match &t.what {
+                        What::Action(_, Some(id), v) => *values.entry(*id).or_insert(0.0) += *v,
+                        What::Pad(p) => pad(*p, &mut buttons, &mut lt, &mut rt, &mut stick),
+                        What::Key(c) => virt.push(*c),
                         _ => {}
                     }
                 }
             }
         }
         let wheel_held = buttons & (1 << 2) != 0 || wheel_key;
-        k.taps.retain(|&(_, _, until)| now < until);
-        k.pad_taps.retain(|&(_, until)| now < until);
-        k.key_taps.retain(|&(_, until)| now < until);
+        k.taps.retain(|&(_, _, _, until)| now < until);
+        k.pad_taps.retain(|&(_, _, until)| now < until);
+        k.key_taps.retain(|&(_, _, until)| now < until);
         if enabled {
-            virt.extend(k.key_taps.iter().map(|&(c, _)| c));
+            virt.extend(k.key_taps.iter().filter(|&&(_, on, _)| now >= on).map(|&(c, _, _)| c));
             // Native mouse buttons: the game's keyboard device doesn't see them, so the mod
             // presses their codes for it.
+            // Not while a layer that is on binds the button itself (the radio menu's clicks don't
+            // also shoot or aim).
+            let layer_binds = |c: u16| layers.iter().any(|n| k.cfg.binds_in(n, c));
             for &c in &held {
-                if config::is_mouse_button(c) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) {
+                if config::is_mouse_button(c) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) && !layer_binds(c) {
                     virt.push(c);
                 }
             }
@@ -1378,11 +1459,15 @@ mod game {
             k.virt_down = virt;
         }
         if enabled {
-            for &(id, v, _) in &k.taps {
-                *values.entry(id).or_insert(0.0) += v;
+            for &(id, v, on, _) in &k.taps {
+                if now >= on {
+                    *values.entry(id).or_insert(0.0) += v;
+                }
             }
-            for &(p, _) in &k.pad_taps {
-                pad(p, &mut buttons, &mut lt, &mut rt, &mut stick);
+            for &(p, on, _) in &k.pad_taps {
+                if now >= on {
+                    pad(p, &mut buttons, &mut lt, &mut rt, &mut stick);
+                }
             }
         }
 
@@ -1913,8 +1998,9 @@ mod game {
                         What::Action(n, _, _) => n.clone(),
                         What::Pad(p) => alloc::format!("pad:{}", config::pad_name(*p)),
                         What::Key(c) => alloc::format!("key:{}", config::key_name(*c)),
+                        What::Layer(n) => alloc::format!("layer:{n}"),
                     };
-                    if t.tap { alloc::format!("tap:{w}") } else { w }
+                    if t.tap { alloc::format!("tap:{w}") } else if t.toggle { alloc::format!("toggle:{w}") } else { w }
                 })
                 .collect();
             let l = alloc::format!("DOWN {} in {state}{layer}: {}", config::key_name(code), sends.join(" "));
@@ -1933,6 +2019,7 @@ mod game {
                     }
                     What::Action(n, None, _) => names_unbound.push(alloc::format!("{n}?")),
                     What::Pad(_) | What::Key(_) => pads += 1,
+                    What::Layer(_) => {}
                 }
             }
             k.presses.insert(code, Press { at: now, state, actions, unbound: names_unbound, pads });
@@ -2006,8 +2093,7 @@ mod game {
             }
             match hooks::install_lookup(base, host::hooks::game_size()) {
                 Ok(()) => {
-                    crate::LOOKUP_HOOKED.store(true, core::sync::atomic::Ordering::Release);
-                    log.line("WHEELMAP the weapon wheel's LB-only mappings are caught as the game walks them and rebound natively");
+                    log.line("WHEELMAP hidden mappings (the wheel's LB, focus mode's L3+R3, the radio menu's D-pad left) are caught as the game walks them and rebound natively");
                 }
                 Err(e) => {
                     let l = alloc::format!("WHEELMAP lookups not hooked (the wheel will not stay open on its key): {e}");
@@ -2051,13 +2137,12 @@ mod game {
                 axisbound: BTreeMap::new(),
                 lbmaps: Vec::new(),
                 lookup_seen: Vec::new(),
-                caught_wheel: false,
-                caught_focus: false,
                 mg_was: false,
                 mg_ptr: (0.0, 0.0),
                 kb_dev: 0xFF,
                 virt_down: Vec::new(),
                 key_taps: Vec::new(),
+                toggled: Vec::new(),
                 stamp_delta: None,
                         learn_map_state: "",
                 taps: Vec::new(),
@@ -2136,6 +2221,24 @@ mod game {
         static STARTED: AtomicBool = AtomicBool::new(false);
         static SLOW_AT: AtomicU64 = AtomicU64::new(0);
         static TOGGLE_HELD: AtomicBool = AtomicBool::new(false);
+        /// The `layer:` sections on now, as name hashes (for the keycaps: glyphs.rs).
+        static LAYERS: [core::sync::atomic::AtomicU32; 8] = [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+
+        fn name_hash(name: &str) -> u32 {
+            name.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) | 1
+        }
+
+        pub(crate) fn set_layers(names: &[String]) {
+            for (i, slot) in LAYERS.iter().enumerate() {
+                slot.store(names.get(i).map_or(0, |n| name_hash(n)), Ordering::Relaxed);
+            }
+        }
+
+        /// Whether the `layer:` section `name` is on (e.g. "radio": the vehicle / radio menu).
+        pub fn layer_on(name: &str) -> bool {
+            let h = name_hash(name);
+            LAYERS.iter().any(|s| s.load(Ordering::Relaxed) == h)
+        }
 
         /// Starts the controls once (from a game thread, after the game's start-up code ran).
         pub fn start() -> bool {

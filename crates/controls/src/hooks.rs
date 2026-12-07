@@ -608,22 +608,6 @@ pub fn install(base: usize, size: usize, notes: &mut alloc::vec::Vec<String>) ->
     done
 }
 
-unsafe fn restore(base: usize, at: u32, to: u32, opcode: u8) {
-    let Some(api) = host::os::api() else { return };
-    let from = base + at as usize;
-    let rel = ((base + to as usize) as i64 - (from as i64 + 5)) as i32;
-    let mut bytes = [opcode, 0, 0, 0, 0];
-    bytes[1..].copy_from_slice(&rel.to_le_bytes());
-    let mut old = 0u32;
-    if (api.virtual_protect)(from as *const c_void, 5, 0x40, &mut old) == 0 {
-        return;
-    }
-    core::ptr::copy_nonoverlapping(bytes.as_ptr(), from as *mut u8, 5);
-    let mut unused = 0u32;
-    (api.virtual_protect)(from as *const c_void, 5, old, &mut unused);
-    (api.flush_instruction_cache)((api.get_current_process)(), from as *const c_void, 5);
-}
-
 /// The action object's state (`action+0xD0`) for action `id` in the player's pad, if the
 /// current control scheme binds it.
 pub unsafe fn action_state(base: usize, id: usize) -> Option<usize> {
@@ -658,15 +642,6 @@ pub fn install_lookup(base: usize, size: usize) -> Result<(), String> {
     crate::srclookup::set_base(base);
     // SAFETY: every site is checked byte for byte against its stock `call rel32` first.
     unsafe { status(redirect_with_tail_jumps(base, size, &crate::srclookup::sites(), &[])) }
-}
-
-pub fn uninstall_lookup(base: usize) {
-    // SAFETY: the sites install_lookup redirected, restored to their stock call.
-    unsafe {
-        for s in crate::srclookup::sites() {
-            restore(base, s.call_rva, s.original_rva, 0xE8);
-        }
-    }
 }
 
 /// The native mouse look (camera.rs): the two look-input call sites.

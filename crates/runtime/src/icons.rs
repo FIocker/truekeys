@@ -197,6 +197,32 @@ pub fn key_for_action(cfg: &Config, state: &str, action: &str) -> Option<u16> {
     hit(&deciding(cfg, &plain), &|w| matches!(w, What::Key(k) if *k == native))
 }
 
+/// The key a `layer:` section that is on binds to `action` (the first of `layers` that does).
+pub fn layer_key_for_action(cfg: &Config, layers: &[&str], action: &str) -> Option<u16> {
+    layers.iter().find_map(|name| {
+        let i = cfg.sections.iter().position(|s| s.name == *name)?;
+        cfg.sections[i]
+            .binds
+            .iter()
+            .find(|(_, ts)| ts.iter().any(|t| matches!(&t.what, What::Action(n, _, v) if n == action && *v > 0.0)))
+            .map(|&(c, _)| c)
+    })
+}
+
+/// For an action in a layer that a held key of a layer that is on opens (`[radio] Mouse2 =
+/// layer:radio_tabs`, then `[radio_tabs] WheelDown = ...`): (the held key, the key in that layer).
+pub fn nested_layer_key_for_action(cfg: &Config, layers: &[&str], action: &str) -> Option<(u16, u16)> {
+    layers.iter().find_map(|name| {
+        let i = cfg.sections.iter().position(|s| s.name == *name)?;
+        cfg.sections[i].binds.iter().find_map(|(held, ts)| {
+            ts.iter().find_map(|t| match &t.what {
+                What::Layer(inner) if !t.toggle => layer_key_for_action(cfg, &[inner.as_str()], action).map(|k| (*held, k)),
+                _ => None,
+            })
+        })
+    })
+}
+
 /// (Xbox icon number, keycap icon number) for every button with a key in `state`.
 /// `keycaps` lists the key code of keycap i (glyphs.bin order).
 pub fn icon_map(cfg: &Config, state: &str, keycaps: &[u16]) -> Vec<(u32, u32)> {
@@ -246,5 +272,14 @@ mod tests {
         let caps = [key_code("Space").unwrap(), key_code("W").unwrap()];
         let m = icon_map(&c, "foot", &caps);
         assert!(m.contains(&(30, 1000)) && m.contains(&(12, 1001)));
+    }
+
+    #[test]
+    fn layer_keys_for_radio_menu() {
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let on = ["radio"];
+        assert_eq!(layer_key_for_action(&c, &on, "HUD_QUICK_SELECT_AUDIO_SELECTION_NEXT"), Some(crate::config::WHEEL_DOWN));
+        assert_eq!(nested_layer_key_for_action(&c, &on, "HUD_QUICK_SELECT_RIGHT_AXIS_Y"), Some((0x02, crate::config::WHEEL_DOWN)));
+        assert_eq!(nested_layer_key_for_action(&c, &[], "HUD_QUICK_SELECT_RIGHT_AXIS_Y"), None);
     }
 }
