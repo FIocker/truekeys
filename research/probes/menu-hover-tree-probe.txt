@@ -1,0 +1,67 @@
+================================================================================
+PROBE: FWUI Menu Screen Stack, Focus Controllers & Top-Bar Widget Tree
+File format: .txt reference probe (extracted from larp-native/src/native_input.rs)
+Target build: game.exe (SHA-256 e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993)
+================================================================================
+
+PURPOSE
+-------
+Read-only live UI tree dumper triggered automatically once per steady menu screen
+and on-demand via F7 (VK 0x76). Hooks the UI system message handler (0x583f9b0,
+vtable 0x619e180) to record live UI systems and runs on the per-frame UI input
+broadcaster (0xcab350) to walk:
+  - Screen stack: ui + 0x5c (u32 depth), ui + 0x60 (entry** array)
+  - Per stack entry: +0x2c (u32 screen_count), +0x30 (wrapper** array)
+  - Per wrapper: +0x00 (controller/manager object*), +0x08 (u8 kind: 0=ctrl, 1=mgr)
+  - Per controller: +0x30 (widget holder -> +0x10 root widget), +0x48 (active -> +0x20 != 0),
+    +0x60/+0x68 (child controllers), +0x1a8 (list_flag), +0x180/+0x184 (focus request id0/id1)
+  - Per widget: +0x00 (vtable), +0x70 (parent), +0x148 (flags; bit 0x400 = HIDDEN),
+    +0x155 (visible byte), +0x16c (u32 child_count), +0x170 (widget** children)
+
+KEY DISCOVERIES FROM THIS PROBE
+-------------------------------
+1. Bounds safety (`h_bounds_safe`): Calling `fwui_get_bounds` (0x108abf0) walks the
+   parent chain (`+0x70`) and invokes vtable `+0x18` on every ancestor. Always
+   verify every ancestor has an in-image vtable before calling `fwui_get_bounds`.
+2. Focusable safety (`h_focusable_safe`): `fwui_is_focusable` (0x232f250 / 0x2a295f0)
+   walks `node + 0x78` ({entries, u16 count}) and calls vtable `+0x18` unchecked;
+   in pause/progress menus an entry can be a hash, so validate every entry first.
+3. Visibility (`h_visible`): Active dynamic-list row `[0]` has `b153 == 0, b155 == 1,
+   (flags148 & 0x400) == 0`. Check `(flags148 & 0x400) == 0 && b155 == 1` only.
+4. Selectable row highlight: `ROW_HIGHLIGHT_VTABLE = 0x61a0f90` (direct child on
+   pause/settings rows & left tab rail; nested 2 levels deep on Progress 14-card
+   carousel). Phone app grid icons use `ICON_HIGHLIGHT_VTABLE = 0x61a7660`.
+5. Scroll-viewport wrapper: `vt +0x6311fe0` (viewport) -> single child `vt +0x631ad00`
+   (wide horizontal card strip) -> 14 cards (`vt +0x6310470`). Unwrap single-child
+   containers while keeping the outer viewport bounds as `clip`.
+6. Top horizontal Tab/Q bars (UNCOMPLETED):
+   - Pause/Map top bar (`JASON & LUCIA | MAP | BRIEF | PROGRESS`): `vt +0x63149a0`
+     (active tab index at `+0x338`; `[Tab]`/`[Q]` icons are siblings of the label strip).
+   - Settings top bar (`CONTROL SCHEME | CONTROLLER | ... | ACCOUNT`): lives inside
+     `top root` at `y in 120..240`, outside the active focus list controller.
+
+SOURCE SNIPPET (Rust — Top-Bar & Widget Tree Dumper)
+----------------------------------------------------
+fn hd_top_bar(base: u64, w: u64, px: f32, py: f32, depth: usize, out: &mut Vec<String>) {
+    if depth > 8 || out.len() >= HOVER_DUMP_LINES || !hobj(base, w) {
+        return;
+    }
+    let count = h32(w + 0x16c) as u64;
+    let arr = h64(w + 0x170);
+    if count == 0 || count > 256 || !hptr(arr) {
+        return;
+    }
+    let pad = "  ".repeat(depth + 2);
+    for i in 0..count {
+        if out.len() >= HOVER_DUMP_LINES { return; }
+        let c = h64(arr + i * 8);
+        if !h_visible(base, c) { continue; }
+        if let Some([_, y, _, h]) = h_bounds(base, c) {
+            if y >= 360.0 { continue; }
+            if y + h <= 360.0 {
+                out.push(format!("{pad}[{i}] {}", hd_widget(base, c, px, py)));
+            }
+        }
+        hd_top_bar(base, c, px, py, depth + 1, out);
+    }
+}

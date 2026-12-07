@@ -1,4 +1,50 @@
-# truekeys
+# native-truekeys (`Night6767` Fork of `FiveNine/truekeys`)
+
+> **100% Native Keyboard & Mouse Controls — Zero Gamepad Emulation.**  
+> This fork preserves **FiveNine's** original standalone `truekeys` DLL + patcher (`crates/`, `patcher/`, `tools/`, `assets/`, `docs/`) completely intact, and adds **Night6767's** host-side native KBM engine (`larp-native/`), reverse-engineering dev notes (`research/`), standalone `.txt` probes (`research/probes/`), and an **AI Rebuild Prompt** ([`AI-REBUILD-PROMPT.md`](AI-REBUILD-PROMPT.md)) so anyone can download the ZIP and rebuild/integrate it with AI assistance.
+
+---
+
+## Attribution & Code Share (`Night6767` vs. `FiveNine`)
+
+Measured across the Rust source in this repository (excluding third-party `mapmouse.rs` base):
+
+| Contributor | Share (%) | Scope in This Repository |
+|---|---|---|
+| **Night6767** | **~51%** (~6,100 lines of Rust + config, dev notes, probes, AI prompt) | Host-side native KBM engine in [`larp-native/`](larp-native/): `native_input.rs` (`5,984` lines), `native.rs` (`115` lines), native-only `mapmouse.rs` adaptation (gating off `MapPad` + `take_native_click()` for `INPUT_MAP_MENU_ACCEPT`), `native-bindings.ini`, [`research/DEV-NOTES-native-input.md`](research/DEV-NOTES-native-input.md), [`research/probes/`](research/probes/), and [`AI-REBUILD-PROMPT.md`](AI-REBUILD-PROMPT.md). |
+| **FiveNine** (upstream [`truekeys`](https://github.com/fivenine/truekeys)) | **~49%** (`5,885` lines of Rust + patcher, icon pipeline & docs) | Original standalone `truekeys` DLL runtime (`crates/controls`, `crates/host`, `crates/runtime`), PE patcher (`patcher/`), Scaleform keycap icon library (`tools/`, `assets/`), interactive control map (`docs/`), `config/truekeys.ini`, and `larp-amd` patches (`patches/`). |
+| **TrustNo1 / Darner** *(third-party, GPL-3.0)* | Base of `mapmouse.rs` (`1,089` lines) | Original World Map mouse hooks (`MapInputHandler` / `MapCam`), adapted by **Night6767** in `larp-native/src/mapmouse.rs` to disable `MapPad` controller emulation in native mode and emit native `INPUT_MAP_MENU_ACCEPT` short clicks. |
+
+---
+
+## What Is Different & What Was Added (`Night6767` vs. `FiveNine`)
+
+| Area | FiveNine (`truekeys` upstream) | Night6767 (`larp-native/` additions & changes) |
+|---|---|---|
+| **Injection Method** | Standalone DLL (`truekeys_runtime.dll`) linked into `game_truekeys.exe` via `patcher/truekeys_patch.py`. | **Host-side native engine** compiled directly into `larp` (`larp-native/src/`) — no `game.exe` binary patching required. |
+| **Camera Look & ADS** | Native camera look inside the game's camera update. | Added tuned `LARP_NATIVE_LOOK_SCALE` (`0.00030`) & `LARP_NATIVE_AIM_SCALE` (`0.45`), plus **ramp-momentum zeroing** (`block+0x340` `+0x84/+0x88/+0x8c`) to remove console stick coast-after-stop. |
+| **Weapon Switching (`1–9` & Scroll Wheel)** | Control-system action bindings (`INPUT_SELECT_WEAPON_*`, `INPUT_SELECT_NEXT/PREV_WEAPON`). | **Added direct native equip via `0x5332f0` + `comp 0x26` SwissTable auto-population** (filtered strictly to local player `comp 0x19 + 0x10`, always equipping to active hand `slot = 0`, deduplicated by `def`). **Category-grouped `1–9` hotbinds** with GTA V PC–style **in-slot cycling** (`1` Unarmed, `2` Melee/Knife, `3` Sidearm/Handgun, `4` Equipment: Binoculars ↔ Flashlight ↔ Fishing Rod, `5` Longarms) and **weapons-only mouse wheel** (skips key `4` gadgets; yields to scope zoom & weapon wheel). |
+| **World Map Mouse** | Standard menu/map bindings. | **Added 100% native World Map mouse** (`larp-native/src/mapmouse.rs` with `MapPad` gated off): live cursor (`0x23246d0`), 1:1 left-drag pan (`0x22daac0`), cursor-pivot wheel zoom (`0x22daf20`), and **short-click LMB waypoint** (`INPUT_MAP_MENU_ACCEPT = 0x0c`, `< 4px` threshold so dragging never drops stray waypoints). |
+| **Menu Hover & Clicks** | Game menu bindings + keycap prompts. | **Added FWUI focus-tree hover engine** (`0x583f9b0` / `0xcab350` / `0x232e580` / `0x232f300`): instant hover (`150ms/120ms`), **hover-only LMB clicks** (clicking empty menu background does nothing), **RMB back**, dynamic-list row `[0]` fix (`b153`), **Progress / Achievements 14-card huge panel unwrapping** (`vt +0x6311fe0 → +0x631ad00`, depth-2 highlight), and **edge-card auto-scroll lock** (`ANIMALS` carousel fix). |
+| **Hotwire Minigame** | Stick/mouse pointing. | **Decoupled mouse** from hotwire (prevents left-pull drift); pure **WASD** (left ring) + **Arrow keys** (right ring) with extended scan-code fix (`0xE000`). |
+| **Scope Zoom, Camera & Radio** | Core layout. | Added scope/binocular wheel zoom (`INPUT_SNIPER_ZOOM_IN/OUT_SECONDARY` & `_ONLY`), camera switch (`V`), and vehicle radio (`,` / `.`). |
+| **Research, Probes & AI Rebuild** | Upstream `README.md`. | **Added** [`research/DEV-NOTES-native-input.md`](research/DEV-NOTES-native-input.md), standalone `.txt` probes & Ghidra headless scripts in [`research/probes/`](research/probes/), and [`AI-REBUILD-PROMPT.md`](AI-REBUILD-PROMPT.md). |
+
+### Known Uncompleted / TODO (Documented in Dev Notes, Removed from Runtime)
+- **Top horizontal `Tab`/`Q` bar clicking** (Pause/Map `vt +0x63149a0` & Settings top tabs): use keyboard **`Tab` / `Q`**.
+- **Settings mouse wheel & vertical scrollbar dragging**: use keyboard **Up/Down arrows** or **W/S**.
+- See [`research/DEV-NOTES-native-input.md`](research/DEV-NOTES-native-input.md#4-known-uncompleted--future-todo-items) for full reverse-engineering findings and next steps.
+
+---
+
+## Quick Start (Download ZIP + AI Rebuild)
+
+- **Want to rebuild/integrate `larp-native/` into your `larp` host?** Open [`AI-REBUILD-PROMPT.md`](AI-REBUILD-PROMPT.md), copy the prompt, and paste it into your AI coding assistant.
+- **Want to build FiveNine's standalone `truekeys_runtime.dll` + patcher?** Follow FiveNine's original instructions below.
+
+---
+
+## Original `truekeys` Documentation (FiveNine)
 
 <p align="center">
   <picture>

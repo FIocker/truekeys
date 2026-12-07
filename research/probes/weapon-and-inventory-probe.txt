@@ -1,0 +1,89 @@
+================================================================================
+PROBE: Player Inventory (comp 0x26 SwissTable) & Equipped Weapons (comp 0x19)
+File format: .txt reference probe (extracted from larp-native/src/native_input.rs)
+Target build: game.exe (SHA-256 e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993)
+================================================================================
+
+PURPOSE
+-------
+Read-only live memory probe triggered by F7 (VK 0x76). Walks the local player's
+ECS inventory component (comp 0x26 -> +0x18 inv -> +0x10 table -> +0x60 SwissTable
+groups, stride 0x190, 16 slots per group) and CPedEquippedWeapons (comp 0x19),
+resolving each equippable item's:
+  - CEquippableItem*  = *(item_ptr + 0x78)
+  - CItemDef*         = *(eq + 0x28)
+  - CItemInfo*        = *(def + 0x10)  -> +0x20 = weapon_hash, +0x364 bit 1 = firearm
+  - SlotConfig*       = *(eq + 0x30) ?: *(def + 0x100)
+  - Slot tables 0..3  = *(cfg + 0x28 + t*8) -> +0x10 -> (+0x14 count, +0x18 u32[])
+    (slot 0 = active right hand, slot 1 = left hand, slots 2..3 = holsters, >=4 = back/sling)
+
+HOW TO BUILD & USE THIS PROBE
+-----------------------------
+1. Every memory read MUST go through an SEH-safe `copy(addr, len)` / `hptr(addr)`
+   helper (using ReadProcessMemory on GetCurrentProcess() or VEH/SEH guard) so
+   transient pointers during level loads never crash the host.
+2. Call `dump_inventory()` on F7 edge (or log items once on first `sync_from_inventory`).
+3. Inspect the generated `logs/inventory-dump.txt` to discover new weapon hashes,
+   slot tables, or holster IDs for untested weapons (rifles, shotguns, throwables).
+
+SOURCE SNIPPET (Rust)
+---------------------
+fn item_hand_weapon_meta(item_ptr: u64) -> Option<HandWeaponMeta> {
+    if !hptr(item_ptr) { return None; }
+    let eq = h64(item_ptr + 0x78);
+    if !hptr(eq) { return None; }
+    let def = h64(eq + 0x28);
+    let mut cfg = h64(eq + 0x30);
+    if cfg == 0 {
+        if !hptr(def) { return None; }
+        cfg = h64(def + 0x100);
+    }
+    if !hptr(cfg) { return None; }
+
+    let mut has_hand_slot = false;
+    let mut all_slots = [0u32; 6];
+    let mut all_slots_len = 0usize;
+    for table_idx in 0u64..3 {
+        let holder = h64(cfg + 0x28 + table_idx * 8);
+        if !hptr(holder) { continue; }
+        let list = h64(holder + 0x10);
+        if !hptr(list) { continue; }
+        let count = h32(list + 0x14).min(16);
+        let arr = h64(list + 0x18);
+        if count == 0 || !hptr(arr) { continue; }
+        for k in 0..count as u64 {
+            let s = h32(arr + k * 4);
+            if s == 0 { has_hand_slot = true; }
+            if all_slots_len < all_slots.len() && !all_slots[..all_slots_len].contains(&s) {
+                all_slots[all_slots_len] = s;
+                all_slots_len += 1;
+            }
+        }
+    }
+    if !has_hand_slot { return None; }
+
+    let info = if hptr(def) { h64(def + 0x10) } else { 0 };
+    let weapon_hash = if hptr(info) { h32(info + 0x20) } else { 0 };
+    let is_firearm = hptr(info) && (h8(info + 0x364) & 2) != 0;
+    let def40 = if hptr(def) { h64(def + 0x40) } else { 0 };
+    Some(HandWeaponMeta { def, def40, is_firearm, weapon_hash, all_slots, all_slots_len })
+}
+
+// SwissTable layout (0x54164a0):
+//   comp26 = ecs_component(base, 0x26)
+//   inv    = h64(comp26 + 0x18)
+//   tab    = h64(inv + 0x10)
+//   groups = h32(tab + 0x60)         // power of two, <= 1024
+//   ptr    = h64(tab + 0x68)         // array of groups, stride = 0x190 bytes
+//   Per group (0x190 bytes):
+//     +0x00..+0x10 : 16 control bytes (bit 0x80 clear => occupied slot)
+//     +0x10 + i*0x18: { guid_lo: u64, guid_hi: u64, item_ptr: u64 }
+
+// Native equip API (0x5332f0):
+//   fn(mgr: u64, guid_ptr: *const [u64; 2], slot: u32, opts_ptr: *const [u8; 48]) -> u32
+//   mgr  = ecs_component(base, 0x19) + 0x10   (local player's CPedEquippedWeapons)
+//   slot = 0                                   (ALWAYS 0 = active right hand)
+//   opts = 48-byte struct from 0x4aa2f10:
+//          +0x00..+0x08 = 0x0000_0003_0000_0002u64 (animated equip)
+//          +0x0d..+0x0f = 0x0101u16
+//          +0x20..+0x24 = hash (0 for GUID equip, 0xa2719263 for WEAPON_UNARMED)
