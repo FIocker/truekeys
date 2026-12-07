@@ -173,6 +173,41 @@ Every layout is also on the [interactive control map](https://fivenine.github.io
 </p>
 </details>
 
+## Troubleshooting
+
+**The host stops at start-up: "build unknown", or "no table of … for this build".**
+Hosts that keep fixes per game build usually recognise the build by the exe's hash. The patched
+copy (`game_truekeys.exe`) has a different hash from the original, so such a host doesn't know
+it and refuses to start, or runs without its fixes. The host needs an option that says "this exe
+is a patched copy of that original": point it at your unmodified `game.exe` (the supported
+build above). If your host has no such option yet, it can't run the patched copy; ask its
+maintainers, or use a build of the host that has it.
+
+**Keys do two things at once (for example a key also presses a controller button).**
+The host is turning keyboard and mouse into a controller on top of truekeys. Switch the host's
+own keyboard & mouse mapping off, but keep it passing raw mouse input to the game (see the next
+entry).
+
+**The mouse doesn't turn the camera.**
+truekeys reads raw mouse input (`WM_INPUT`) from the game's window. If the host's "controller
+only" mode stops delivering it, `truekeys-run<N>.log` says *no WM_INPUT has reached the mod's
+window hook*. Use a host mode that keeps raw mouse input without mapping keys to a controller.
+
+**Prompts show controller buttons, or two kinds of keycaps.**
+truekeys draws keycaps itself. Switch the host's own button-prompt replacement off (keep the
+stock prompts there), and check that `input_icons_truekeys.gfx` is next to the patched exe;
+`truekeys.log` says *library: … loaded* when it found it.
+
+**The patcher says "not the supported build".**
+Your `game.exe` is a different version. Only the build with the SHA-256 above is supported.
+
+**No `truekeys.log` appears next to the game.**
+The original exe was launched, not the patched copy. Launch `game_truekeys.exe` (the name is
+your exe's name plus `_truekeys`).
+
+When asking for help, include `truekeys.log`, the newest `truekeys-run<N>.log`, and your host's
+log from the start of the run.
+
 ## How it works
 
 - **Patcher** (`patcher/truekeys_patch.py`): checks the exe's SHA-256, adds one section holding an entry
