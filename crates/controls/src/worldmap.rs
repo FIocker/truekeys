@@ -21,6 +21,8 @@
 //!   grabbed stays under the cursor;
 //! - 0x1423240C0 `(handler, on)`: the cursor shown (handler +0x159); 0x142324060 `(handler)`: the
 //!   cursor set up before its first use;
+//! - 0x1422DA980 `(camera, 0, 1)`: leaves an interior's view (back to the world map); not while the
+//!   manager's `+0x486` holds the map in it;
 //! - +0x1C0 the camera's viewport (null: not drawn), +0x238 its heading in degrees, +0x314 its
 //!   zoom, +0x350 / +0x478 an eased move toward a target in progress, +0x3CC an interior's view,
 //!   +0x450 still opening, +0x48B the cursor's snapping (2: free).
@@ -46,10 +48,12 @@ const CENTRE_CALL: u32 = 0x0232_3392;
 const CURSOR_SHOWN: usize = 0x0232_40C0;
 const CURSOR_SETUP: usize = 0x0232_4060;
 const SCREEN_TO_MAP: usize = 0x022D_A8C0;
+const LEAVE_INTERIOR: usize = 0x022D_A980;
 
 /// The first bytes of each function called, as the supported build has them: checked before the
 /// hook goes in, so another build (or another mod's patch) leaves the map alone.
-const PROLOGUES: [(usize, &[u8]); 9] = [
+const PROLOGUES: [(usize, &[u8]); 10] = [
+    (LEAVE_INTERIOR, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48]),
     (SCREEN_TO_MAP, &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE]),
     (SET_CURSOR, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0xC5]),
     (CURSOR_SHOWN, &[0x48, 0x81, 0xC1, 0x59, 0x01, 0x00, 0x00, 0x45]),
@@ -85,6 +89,8 @@ static DRAG_FROM_X: AtomicU32 = AtomicU32::new(0);
 static DRAG_FROM_Y: AtomicU32 = AtomicU32::new(0);
 static DRAG_TO_X: AtomicU32 = AtomicU32::new(0);
 static DRAG_TO_Y: AtomicU32 = AtomicU32::new(0);
+/// `map_drag_invert`: a drag moves the map the other way.
+pub static DRAG_INVERT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Pans / zooms applied (for the log).
 pub static APPLIED: AtomicU32 = AtomicU32::new(0);
 
@@ -160,6 +166,12 @@ pub fn drag_cursor(dx: f32, dy: f32) {
     DRAG_TO_X.store(CURSOR_X.load(Ordering::Relaxed), Ordering::Relaxed);
     DRAG_TO_Y.store(CURSOR_Y.load(Ordering::Relaxed), Ordering::Relaxed);
     DRAG_ON.store(1, Ordering::Release);
+}
+
+/// The mouse's cursor on the map to (`x`, `y`) (share of the screen), as a move or a drag.
+pub fn cursor_to(x: f32, y: f32, drag: bool) {
+    let (cx, cy) = (f32::from_bits(CURSOR_X.load(Ordering::Acquire)), f32::from_bits(CURSOR_Y.load(Ordering::Acquire)));
+    if drag { drag_cursor(x - cx, y - cy) } else { move_cursor(x - cx, y - cy) }
 }
 
 /// The map just opened: its own centred cursor until the mouse moves.
@@ -259,6 +271,7 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
         let at = |x: &AtomicU32, y: &AtomicU32| Vec4([f32::from_bits(x.load(Ordering::Relaxed)), f32::from_bits(y.load(Ordering::Relaxed)), 0.0, 0.0]);
         let (from, to) = (at(&DRAG_FROM_X, &DRAG_FROM_Y), at(&DRAG_TO_X, &DRAG_TO_Y));
         if let Some((dx, dy)) = map_shift(base, camera, &from, &to) {
+            let (dx, dy) = if DRAG_INVERT.load(Ordering::Relaxed) { (-dx, -dy) } else { (dx, dy) };
             stop_easing(camera);
             let v = Vec4([dx, dy, 0.0, 0.0]);
             let add: unsafe extern "system" fn(usize, *const Vec4) -> u8 = core::mem::transmute(base + ADD_TARGET);
@@ -293,6 +306,20 @@ unsafe extern "system" fn camera_fetched(holder: usize) -> usize {
         set(handler, &at);
     }
     let interior = ((camera + 0x3CC) as *const u8).read() != 0;
+    if notches < 0 && interior {
+        // Wheel down in an interior's view: back out to the world map, as the pad does.
+        let manager = ((base + MANAGER) as *const usize).read_unaligned();
+        let held = manager > 0x10000 && manager & 7 == 0 && ((manager + 0x486) as *const u8).read() != 0;
+        if !held {
+            let leave: unsafe extern "system" fn(usize, u8, u8) = core::mem::transmute(base + LEAVE_INTERIOR);
+            leave(camera, 0, 1);
+            if handler_ok {
+                let shown: unsafe extern "system" fn(usize, u8) = core::mem::transmute(base + CURSOR_SHOWN);
+                shown(handler, 1);
+            }
+            moved = true;
+        }
+    }
     if notches != 0 && !interior {
         stop_easing(camera);
         let mut factor = 1.0f32;

@@ -209,6 +209,15 @@ pub static NATIVE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 /// Radians per count (f32 bits), sensitivities included; and y inverted.
 pub static NATIVE_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub static NATIVE_INVERT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Vertical turn speed relative to horizontal (f32 bits; `[mouse] vertical_sensitivity`).
+pub static NATIVE_Y_FACTOR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// `[mouse] no_coast`: after each look update, the look block's stick-ramp node (`block + 0x340`,
+/// its accumulators `+0x84 / +0x88 / +0x8C`, from Night6767's notes) is zeroed, so a stick-shaped
+/// look input can't keep turning after the input stops. The mouse itself is added after that ramp,
+/// so it doesn't coast either way; this is for hosts that also feed the stick.
+pub static NO_COAST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The look block filled last (for the F7 dump).
+pub static LAST_BLOCK: AtomicUsize = AtomicUsize::new(0);
 static LOOK_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The last block given movement: (block, when us, dx, dy).
 static LATCH_BLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -222,14 +231,73 @@ pub static LOOK_DY: AtomicI32 = AtomicI32::new(0);
 pub static LOOK_MRAD_H: AtomicI32 = AtomicI32::new(0);
 pub static LOOK_MRAD_P: AtomicI32 = AtomicI32::new(0);
 
+/// The look function's first 18 bytes as the supported build has them (whole instructions, none
+/// relative to where they sit: register pushes, the stack frame, two vmovaps to the stack).
+const LOOK_HEAD: [u8; 18] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58, 0xC5, 0x78, 0x29, 0x44, 0x24, 0x40];
+/// The bytes after them, checked so a hook longer than the copied head is noticed.
+const LOOK_NEXT: [u8; 6] = [0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30];
+/// The stock look function reached past any hook on its entry: the head copied, then a jump back
+/// to the rest (0 = not made). A host's own mouse camera hooked there (larp's direct camera) would
+/// otherwise add its turn to the plug-in's; through this it doesn't while the plug-in is on.
+static BYPASS: AtomicUsize = AtomicUsize::new(0);
+/// The step: go past hooks now (the plug-in on with camera = native); else the hooked entry, so the
+/// host's camera works again with the plug-in off.
+pub static BYPASS_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Makes the bypass. Returns what the look function's entry holds: Ok(true) another hook (now
+/// bypassed), Ok(false) the stock code; Err if the bytes after the head aren't the build's.
+pub fn make_bypass(base: usize) -> Result<bool, &'static str> {
+    let entry = base + LOOK_PULL as usize;
+    // SAFETY: the supported build's code, mapped.
+    let (head, next) = unsafe {
+        (core::slice::from_raw_parts(entry as *const u8, LOOK_HEAD.len()), core::slice::from_raw_parts((entry + LOOK_HEAD.len()) as *const u8, LOOK_NEXT.len()))
+    };
+    if next != LOOK_NEXT {
+        return Err("the look function differs past its first 18 bytes");
+    }
+    let hooked = head != LOOK_HEAD;
+    let alloc = host::win::VIRTUAL_ALLOC.get();
+    if alloc == 0 {
+        return Err("no VirtualAlloc");
+    }
+    // SAFETY: VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); the page is
+    // ours and never freed (a camera may be inside it).
+    unsafe {
+        let p = core::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32) -> usize>(alloc)(0, 4096, 0x3000, 0x40);
+        if p == 0 {
+            return Err("VirtualAlloc failed");
+        }
+        let code = p as *mut u8;
+        core::ptr::copy_nonoverlapping(LOOK_HEAD.as_ptr(), code, LOOK_HEAD.len());
+        let jmp = code.add(LOOK_HEAD.len());
+        core::ptr::copy_nonoverlapping([0xFFu8, 0x25, 0, 0, 0, 0].as_ptr(), jmp, 6);
+        (jmp.add(6) as *mut u64).write_unaligned((entry + LOOK_HEAD.len()) as u64);
+        BYPASS.store(p, Ordering::Release);
+    }
+    Ok(hooked)
+}
+
 unsafe extern "system" fn look_pull(block: usize, flag: usize) -> u64 {
     let base = LOOK_BASE.load(Ordering::Relaxed);
-    let orig: unsafe extern "system" fn(usize, usize) -> u64 = core::mem::transmute(base + LOOK_PULL as usize);
+    let bypass = BYPASS.load(Ordering::Acquire);
+    let to = if bypass != 0 && BYPASS_ON.load(Ordering::Relaxed) { bypass } else { base + LOOK_PULL as usize };
+    let orig: unsafe extern "system" fn(usize, usize) -> u64 = core::mem::transmute(to);
     let r = orig(block, flag);
     if block < 0x10000 || block & 3 != 0 {
         return r;
     }
     LOOK_CALLS_SEEN.fetch_add(1, Ordering::Relaxed);
+    LAST_BLOCK.store(block, Ordering::Relaxed);
+    if NO_COAST.load(Ordering::Relaxed) {
+        // Only when all three read as plain numbers (the layout is as noted).
+        let ramp = (block + 0x340 + 0x84) as *mut f32;
+        let v = [ramp.read_unaligned(), ramp.add(1).read_unaligned(), ramp.add(2).read_unaligned()];
+        if v.iter().all(|x| x.is_finite() && x.abs() < 1.0e6) {
+            for i in 0..3 {
+                ramp.add(i).write_unaligned(0.0);
+            }
+        }
+    }
     // Off (menus, the weapon wheel's pointer): the mod's step has the mouse.
     if !NATIVE_ON.load(Ordering::Relaxed) {
         return r;
@@ -263,7 +331,7 @@ unsafe extern "system" fn look_pull(block: usize, flag: usize) -> u64 {
     };
     let ydir = if NATIVE_INVERT.load(Ordering::Relaxed) { 1.0 } else { -1.0 };
     let dh = -(dx as f32) * scale * zoom(0x30);
-    let dp = ydir * dy as f32 * scale * zoom(0x34);
+    let dp = ydir * dy as f32 * scale * zoom(0x34) * f32::from_bits(NATIVE_Y_FACTOR.load(Ordering::Relaxed));
     for (o, d) in [(0usize, dh), (4, dp)] {
         let p = b.add(o).cast::<f32>();
         let cur = p.read_unaligned();

@@ -24,13 +24,15 @@ impl Func {
     }
 }
 
-// From the game's imports.
+// Files: the system's own (kernel32 / kernelbase), else the game's imports. A host's versions may
+// answer with console paths or not write at all (community larp 1.2.1: no log, settings unread).
 pub static CREATE_FILE_W: Func = Func::new("CreateFileW");
 pub static WRITE_FILE: Func = Func::new("WriteFile");
 pub static READ_FILE: Func = Func::new("ReadFile");
 pub static CLOSE_HANDLE: Func = Func::new("CloseHandle");
 pub static GET_FILE_SIZE_EX: Func = Func::new("GetFileSizeEx");
 pub static GET_FILE_ATTRIBUTES_EX_W: Func = Func::new("GetFileAttributesExW");
+// From the game's imports.
 pub static GET_MODULE_FILE_NAME_W: Func = Func::new("GetModuleFileNameW");
 pub static GET_TICK_COUNT64: Func = Func::new("GetTickCount64");
 pub static QUERY_PERFORMANCE_COUNTER: Func = Func::new("QueryPerformanceCounter");
@@ -48,13 +50,10 @@ pub static HEAP_ALLOC: Func = Func::new("HeapAlloc");
 pub static HEAP_FREE: Func = Func::new("HeapFree");
 pub static HEAP_REALLOC: Func = Func::new("HeapReAlloc");
 
-static FROM_GAME: [&Func; 14] = [
-    &CREATE_FILE_W,
-    &WRITE_FILE,
-    &READ_FILE,
-    &CLOSE_HANDLE,
-    &GET_FILE_SIZE_EX,
-    &GET_FILE_ATTRIBUTES_EX_W,
+static FILES: [&Func; 6] = [&CREATE_FILE_W, &WRITE_FILE, &READ_FILE, &CLOSE_HANDLE, &GET_FILE_SIZE_EX, &GET_FILE_ATTRIBUTES_EX_W];
+/// The game's imported versions of [`FILES`] (for [`use_game_files`]).
+static GAME_FILES: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+static FROM_GAME: [&Func; 8] = [
     &GET_MODULE_FILE_NAME_W,
     &GET_TICK_COUNT64,
     &QUERY_PERFORMANCE_COUNTER,
@@ -194,6 +193,32 @@ pub unsafe fn module(name: &str) -> usize {
     0
 }
 
+/// Calls `f` with the full path of every loaded module (load order), up to 512.
+pub unsafe fn each_module_path(mut f: impl FnMut(&[u16])) {
+    let peb: usize;
+    core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+    if peb == 0 {
+        return;
+    }
+    let ldr = rd::<usize>(peb + 0x18);
+    if ldr == 0 {
+        return;
+    }
+    let head = ldr + 0x10;
+    let mut link = rd::<usize>(head);
+    let mut guard = 0;
+    while link != head && link != 0 && guard < 512 {
+        // FullDllName (UNICODE_STRING) at 0x48: length in bytes, then the buffer at 0x50.
+        let len = rd::<u16>(link + 0x48) as usize / 2;
+        let buf = rd::<usize>(link + 0x50);
+        if buf != 0 && len != 0 {
+            f(core::slice::from_raw_parts(buf as *const u16, len));
+        }
+        link = rd::<usize>(link);
+        guard += 1;
+    }
+}
+
 /// The address of export `name` of the module at `base`, following forwarders ("ntdll.RtlX":
 /// Wine's kernel32 / kernelbase forward the heap functions to ntdll); 0 for none.
 pub unsafe fn exported(base: usize, name: &str) -> usize {
@@ -273,18 +298,45 @@ pub unsafe fn init(image_base: usize, import_dir: (u32, u32)) {
         f.addr.store(imported(image_base, f.name), Ordering::Relaxed);
     }
     for f in FROM_SYSTEM {
-        let a = SYSTEM_MODULES.iter().map(|m| module(m)).filter(|&b| b != 0).map(|b| exported(b, f.name)).find(|&a| a != 0).unwrap_or(0);
-        f.addr.store(a, Ordering::Relaxed);
+        f.addr.store(system(f.name), Ordering::Relaxed);
     }
+    for (f, g) in FILES.iter().zip(GAME_FILES.iter()) {
+        let game = imported(image_base, f.name);
+        g.store(game, Ordering::Relaxed);
+        let sys = system(f.name);
+        f.addr.store(if sys != 0 { sys } else { game }, Ordering::Relaxed);
+    }
+}
+
+unsafe fn system(name: &str) -> usize {
+    SYSTEM_MODULES.iter().map(|m| module(m)).filter(|&b| b != 0).map(|b| exported(b, name)).find(|&a| a != 0).unwrap_or(0)
+}
+
+/// The game's imported file functions instead of the system's (for a host whose game folder only
+/// its own versions reach). False when the game imports none of them.
+pub fn use_game_files() -> bool {
+    if GAME_FILES.iter().any(|g| g.load(Ordering::Relaxed) == 0) {
+        return false;
+    }
+    for (f, g) in FILES.iter().zip(GAME_FILES.iter()) {
+        f.addr.store(g.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    true
+}
+
+/// The game's imported `GetFileAttributesExW` (0 = not imported).
+pub fn game_file_attributes() -> usize {
+    GAME_FILES[5].load(Ordering::Relaxed)
 }
 
 /// Logs which functions were not found; true when all were.
 pub fn report() -> bool {
-    let missing: usize = FROM_GAME.iter().chain(FROM_SYSTEM.iter()).filter(|f| f.get() == 0).count();
+    let all = || FROM_GAME.iter().chain(FROM_SYSTEM.iter()).chain(FILES.iter());
+    let missing: usize = all().filter(|f| f.get() == 0).count();
     if missing == 0 {
-        crate::log::line(format_args!("windows: all {} functions found", FROM_GAME.len() + FROM_SYSTEM.len()));
+        crate::log::line(format_args!("windows: all {} functions found", FROM_GAME.len() + FROM_SYSTEM.len() + FILES.len()));
     } else {
-        for f in FROM_GAME.iter().chain(FROM_SYSTEM.iter()).filter(|f| f.get() == 0) {
+        for f in all().filter(|f| f.get() == 0) {
             crate::log::line(format_args!("windows: {} not found", f.name));
         }
     }

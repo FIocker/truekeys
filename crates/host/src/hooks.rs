@@ -99,6 +99,47 @@ pub unsafe fn write_branch(at: usize, to: usize, opcode: u8) -> bool {
     true
 }
 
+/// As [`redirect_with_tail_jumps`] for calls, but a site whose call another mod already turned to
+/// its own code is taken over too (our replacement calls the game's function itself, so the other
+/// mod's work at that call stops). Only `call rel32` sites. Returns how many were taken over.
+///
+/// # Safety
+/// As [`redirect_with_tail_jumps`]; only for calls whose work the plug-in does instead.
+pub unsafe fn redirect_or_take(base: usize, size: usize, calls: &[CallSite]) -> Result<usize, String> {
+    let mut todo = alloc::vec::Vec::new();
+    let mut taken = 0;
+    for c in calls {
+        if c.call_rva as usize + 5 > size {
+            return Err(format!("site {:#x} outside the image", 0x1_4000_0000u64 + u64::from(c.call_rva)));
+        }
+        let at = base + c.call_rva as usize;
+        let to = c.replacement as usize;
+        match branch_target(at, 0xE8) {
+            Some(t) if t == to || stub_to(t) == Some(to) => {}
+            Some(t) => {
+                if t != base + c.original_rva as usize {
+                    taken += 1;
+                }
+                todo.push((at, to));
+            }
+            None => return Err(format!("site {:#x} is no call", 0x1_4000_0000u64 + u64::from(c.call_rva))),
+        }
+    }
+    let mut reached = alloc::vec::Vec::with_capacity(todo.len());
+    for &(at, to) in &todo {
+        match crate::hook::reach(base, at, to) {
+            Some(r) => reached.push((at, r)),
+            None => return Err(format!("replacement {to:#x} out of reach of {at:#x}, and no jump stub could be placed")),
+        }
+    }
+    for (at, to) in reached {
+        if !write_branch(at, to, 0xE8) {
+            return Err(format!("could not write the branch at {at:#x}"));
+        }
+    }
+    Ok(taken)
+}
+
 /// Redirects every call and jump site, or none: each is checked first.
 ///
 /// # Safety

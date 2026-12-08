@@ -72,8 +72,9 @@ unsafe fn function_table(base: usize) -> Option<(usize, usize)> {
     (rva != 0 && size >= 24).then_some((base + rva, size / 12))
 }
 
-/// Writes `bytes` at `at` in the game's code (made writable for it) and flushes it.
-unsafe fn write(at: usize, bytes: &[u8]) -> bool {
+/// Writes `bytes` at `at` in the game's image (made writable for it) and flushes it: code, or a
+/// read-only table such as a vtable slot.
+pub unsafe fn write(at: usize, bytes: &[u8]) -> bool {
     let vp = win::VIRTUAL_PROTECT.get();
     if vp == 0 {
         return false;

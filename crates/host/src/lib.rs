@@ -27,4 +27,5 @@ pub mod hash;
 pub mod hooks;
 pub mod os;
 pub mod keys;
+pub mod watch;
 pub mod sys;
