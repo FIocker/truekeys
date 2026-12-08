@@ -1,5 +1,5 @@
-//! Files in the game's folder: the folder (from the game's own `GetModuleFileNameW`, which a host
-//! answers with the game's path), reading a whole file, and a file's last-write time (to reload
+//! Files in the game's folder: the folder ([`crate::sys::exe_dir`]: the game image's path, which a
+//! host answers with the game's), reading a whole file, and a file's last-write time (to reload
 //! settings when they change).
 
 use alloc::vec::Vec;
@@ -17,18 +17,11 @@ const INVALID: usize = usize::MAX;
 
 /// Finds the game's folder (call once, after win::init).
 pub fn init() {
-    let f = win::GET_MODULE_FILE_NAME_W.get();
-    if f == 0 {
-        return;
+    let dir = crate::sys::exe_dir();
+    crate::log::settle(&dir);
+    if !dir.is_empty() {
+        *DIR.lock() = dir;
     }
-    let mut buf = [0u16; 520];
-    // SAFETY: GetModuleFileNameW(NULL, buf, len).
-    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(usize, *mut u16, u32) -> u32>(f)(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 || n >= buf.len() {
-        return;
-    }
-    let cut = buf[..n].iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |i| i + 1);
-    *DIR.lock() = buf[..cut].to_vec();
 }
 
 /// `name` in the game's folder, as a null-terminated wide path.

@@ -66,20 +66,205 @@ impl WidePath {
     }
 }
 
-/// The game's folder, with its trailing separator.
+/// The game's folder, with its trailing separator. Hosts answer "where is the game" differently
+/// (the title image's path, the host's own exe, a console drive such as `G:\`), so every answer
+/// is a candidate, and the first folder that holds one of truekeys' own files wins:
+/// - `GetModuleFileNameW` of the game image and of the process, as the game imports it (a host's),
+///   then the system's own;
+/// - the folder of this module (the stand-in DLL; a host may load a copy from its cache);
+/// - every `.exe` named on the command line, the current directory, and the folder of every
+///   loaded module but Windows' own.
+///
+/// With none of them holding the files, the first candidate (the old answer). Found once, kept.
 pub fn exe_dir() -> Vec<u16> {
-    let f = win::GET_MODULE_FILE_NAME_W.get();
+    let mut cached = EXE_DIR.lock();
+    if let Some(d) = cached.as_ref() {
+        return d.clone();
+    }
+    let d = find_game_dir();
+    *cached = Some(d.clone());
+    d
+}
+
+static EXE_DIR: crate::lock::Lock<Option<Vec<u16>>> = crate::lock::Lock::new(None);
+static SYS_GET_MODULE_FILE_NAME_W: Lazy = Lazy::new("kernel32.dll", "GetModuleFileNameW");
+static GET_COMMAND_LINE_W: Lazy = Lazy::new("kernel32.dll", "GetCommandLineW");
+static GET_CURRENT_DIRECTORY_W: Lazy = Lazy::new("kernel32.dll", "GetCurrentDirectoryW");
+
+/// Files only truekeys puts in the game's folder.
+const MARKERS: [&str; 3] = ["truekeys.ini", "input_icons_truekeys.gfx", "amd_fidelityfx_loader_xbox_original.dll"];
+
+fn find_game_dir() -> Vec<u16> {
+    let mut cands: Vec<Vec<u16>> = Vec::new();
+    let mut add = |d: Vec<u16>| {
+        if !d.is_empty() && !cands.iter().any(|c| c.eq_ignore_ascii_case_w(&d)) {
+            cands.push(d);
+        }
+    };
+    let own = own_base();
+    for f in [win::GET_MODULE_FILE_NAME_W.get(), SYS_GET_MODULE_FILE_NAME_W.get()] {
+        for m in [crate::hooks::game_base(), 0, own] {
+            add(module_dir(f, m));
+        }
+    }
+    for d in cmdline_dirs() {
+        add(d);
+    }
+    add(current_dir());
+    // Every loaded module's folder, Windows' own left out.
+    let mut mods: Vec<Vec<u16>> = Vec::new();
+    // SAFETY: walks the loader's module list.
+    unsafe { win::each_module_path(|p| mods.push(dir_of(p))) };
+    for d in mods {
+        let sysdir = d.len() > 3 && {
+            let low: Vec<u8> = d.iter().map(|&c| if c < 0x80 { (c as u8).to_ascii_lowercase() } else { 0 }).collect();
+            low.windows(9).any(|w| w == b"\\windows\\")
+        };
+        if !sysdir {
+            add(d);
+        }
+    }
+    // The system's file functions first (they're in use); else the game's imported ones.
+    let sys_attr = win::GET_FILE_ATTRIBUTES_EX_W.get();
+    for (i, c) in cands.iter().enumerate() {
+        if let Some(m) = MARKERS.iter().find(|m| exists(sys_attr, c, m)) {
+            crate::log::line(format_args!("game folder: candidate {i} has {m}"));
+            return c.clone();
+        }
+    }
+    let game_attr = win::game_file_attributes();
+    if game_attr != 0 && game_attr != sys_attr {
+        for (i, c) in cands.iter().enumerate() {
+            if let Some(m) = MARKERS.iter().find(|m| exists(game_attr, c, m)) {
+                if win::use_game_files() {
+                    crate::log::line(format_args!("game folder: candidate {i} has {m} (through the game's file functions)"));
+                    return c.clone();
+                }
+            }
+        }
+    }
+    crate::log::line(format_args!("game folder: none of {} candidates holds truekeys.ini or its icons", cands.len()));
+    cands.into_iter().next().unwrap_or_default()
+}
+
+trait WideEq {
+    fn eq_ignore_ascii_case_w(&self, o: &[u16]) -> bool;
+}
+impl WideEq for Vec<u16> {
+    fn eq_ignore_ascii_case_w(&self, o: &[u16]) -> bool {
+        let low = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else if c == b'/' as u16 { b'\\' as u16 } else { c };
+        self.len() == o.len() && self.iter().zip(o).all(|(&a, &b)| low(a) == low(b))
+    }
+}
+
+/// The folder part (with its separator) of a path; empty for none.
+fn dir_of(p: &[u16]) -> Vec<u16> {
+    match p.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16) {
+        Some(i) => p[..=i].to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// The folder of module `m` (0 = the process) through the `GetModuleFileNameW` at `f`.
+fn module_dir(f: usize, m: usize) -> Vec<u16> {
     if f == 0 {
         return Vec::new();
     }
     let mut buf = [0u16; 520];
-    // SAFETY: GetModuleFileNameW(NULL, buf, len).
-    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(usize, *mut u16, u32) -> u32>(f)(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    // SAFETY: GetModuleFileNameW(module, buf, len).
+    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(usize, *mut u16, u32) -> u32>(f)(m, buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n == 0 || n >= buf.len() {
         return Vec::new();
     }
-    let cut = buf[..n].iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |i| i + 1);
-    buf[..cut].to_vec()
+    dir_of(&buf[..n])
+}
+
+/// The base of the image holding this code (the stand-in DLL, or the game for a patched exe).
+fn own_base() -> usize {
+    let f = win::VIRTUAL_QUERY.get();
+    if f == 0 {
+        return 0;
+    }
+    // MEMORY_BASIC_INFORMATION: BaseAddress, AllocationBase, ... (48 bytes).
+    let mut mbi = [0usize; 6];
+    let here = own_base as fn() -> usize as usize;
+    // SAFETY: VirtualQuery(address, &mbi, size).
+    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(usize, *mut usize, usize) -> usize>(f)(here, mbi.as_mut_ptr(), 48) };
+    if n == 0 { 0 } else { mbi[1] }
+}
+
+/// The folders of the `.exe` paths named on the command line (quoted or not).
+fn cmdline_dirs() -> Vec<Vec<u16>> {
+    let f = GET_COMMAND_LINE_W.get();
+    let mut out = Vec::new();
+    if f == 0 {
+        return out;
+    }
+    // SAFETY: GetCommandLineW returns the process's null-terminated command line.
+    let p = unsafe { core::mem::transmute::<usize, extern "system" fn() -> *const u16>(f)() };
+    if p.is_null() {
+        return out;
+    }
+    let mut line = Vec::new();
+    // SAFETY: read up to the terminating null (bounded).
+    unsafe {
+        while line.len() < 32768 {
+            let c = *p.add(line.len());
+            if c == 0 {
+                break;
+            }
+            line.push(c);
+        }
+    }
+    // Split on quotes and spaces; a token ending ".exe" (case-insensitive) names a program.
+    let mut tokens: Vec<&[u16]> = Vec::new();
+    for (i, part) in line.split(|&c| c == b'"' as u16).enumerate() {
+        if i % 2 == 1 {
+            tokens.push(part);
+        } else {
+            tokens.extend(part.split(|&c| c == b' ' as u16 || c == b'\t' as u16).filter(|t| !t.is_empty()));
+        }
+    }
+    for t in tokens {
+        // "--game=C:\x\game.exe": the path after the last '='.
+        let t = match t.iter().rposition(|&c| c == b'=' as u16) {
+            Some(i) => &t[i + 1..],
+            None => t,
+        };
+        if t.len() > 4 && t[t.len() - 4..].iter().map(|&c| if c < 0x80 { (c as u8).to_ascii_lowercase() } else { 0 }).eq(b".exe".iter().copied()) {
+            out.push(dir_of(t));
+        }
+    }
+    out
+}
+
+fn current_dir() -> Vec<u16> {
+    let f = GET_CURRENT_DIRECTORY_W.get();
+    if f == 0 {
+        return Vec::new();
+    }
+    let mut buf = [0u16; 520];
+    // SAFETY: GetCurrentDirectoryW(len, buf).
+    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(u32, *mut u16) -> u32>(f)(buf.len() as u32, buf.as_mut_ptr()) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Vec::new();
+    }
+    let mut d = buf[..n].to_vec();
+    if d.last() != Some(&(b'\\' as u16)) && d.last() != Some(&(b'/' as u16)) {
+        d.push(b'\\' as u16);
+    }
+    d
+}
+
+/// Whether `dir` + `name` exists, through the `GetFileAttributesExW` at `f`.
+fn exists(f: usize, dir: &[u16], name: &str) -> bool {
+    if f == 0 {
+        return false;
+    }
+    let p = WidePath::join(&[dir], name);
+    let mut data = [0u8; 36];
+    // SAFETY: GetFileAttributesExW(path, GetFileExInfoStandard = 0, &data).
+    unsafe { core::mem::transmute::<usize, extern "system" fn(*const u16, u32, *mut u8) -> i32>(f)(p.as_ptr(), 0, data.as_mut_ptr()) != 0 }
 }
 
 /// A file open for writing.
