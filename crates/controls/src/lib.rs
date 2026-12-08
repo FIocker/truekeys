@@ -23,7 +23,13 @@ mod camera;
 #[cfg_attr(test, allow(dead_code))]
 mod config;
 #[cfg(not(test))]
+mod devtools;
+#[cfg(not(test))]
 mod hooks;
+#[cfg(not(test))]
+mod menu;
+mod peek;
+mod weapons;
 #[cfg(not(test))]
 mod srclookup;
 mod worldmap;
@@ -334,6 +340,21 @@ mod game {
         diag_last: (i32, i32, i32, i32),
         diag_warned: bool,
         started_at: u64,
+        /// Weapon slots (weapons.rs): installed, the slots, what equip calls are queued this tick.
+        weapons_ok: bool,
+        slots: crate::weapons::Slots,
+        /// Menu hover (menu.rs): installed, the plug-in's own pointer, menu trees dumped so far.
+        menu_ok: bool,
+        menu_ptr: (f32, f32),
+        menu_on: bool,
+        menu_dumps: u32,
+        /// When the weapon wheel's key was last held; a blocked wheel step was logged.
+        wheel_key_ms: u64,
+        wheel_ui_noted: bool,
+        /// Keys hold the right stick (`pad:RS_*`).
+        rstick_keys: bool,
+        /// F7 / F8 (devtools.rs).
+        dev: crate::devtools::Dev,
     }
 
     /// Actions the mouse drives.
@@ -393,10 +414,27 @@ mod game {
     // --- Mouse wheel ---------------------------------------------------------------------
 
     static WHEEL: AtomicI32 = AtomicI32::new(0);
+    /// The step wants the Windows cursor out (a menu, `[mouse] menu_cursor`); the window procedure
+    /// (on the window's thread, which owns the cursor's show count) does it and notes it in CURSOR_OUT.
+    static CURSOR_WANT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    static CURSOR_OUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
     static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
     unsafe extern "system" fn wheel_wndproc(hwnd: host::os::Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+        // The menu's cursor: out while a menu is up (again if the host pinned it meanwhile), back
+        // (hidden, pinned to the centre) when the menu closes; the arrow over the game's picture.
+        let want = CURSOR_WANT.load(Ordering::Relaxed);
+        if want && (!CURSOR_OUT.load(Ordering::Relaxed) || host::os::cursor_pinned()) {
+            host::os::cursor_out();
+            CURSOR_OUT.store(true, Ordering::Relaxed);
+        } else if !want && CURSOR_OUT.swap(false, Ordering::Relaxed) {
+            host::os::cursor_back(hwnd);
+        }
+        if want && msg == host::os::WM_SETCURSOR && lparam & 0xFFFF == 1 {
+            host::os::cursor_arrow();
+            return 1;
+        }
         if msg == camera::WM_INPUT {
             camera::on_raw_input(lparam);
         }
@@ -634,7 +672,7 @@ mod game {
                     return;
                 }
                 let r = camera::RADIANS_PER_COUNT * mult;
-                let (dh, dp) = (-(dx as f32) * r, ydir * dy as f32 * r);
+                let (dh, dp) = (-(dx as f32) * r, ydir * dy as f32 * r * m.vertical_sensitivity);
                 // Several ticks in one frame: add onto this frame's request (the camera hasn't
                 // moved yet, so reading it again would drop the earlier movement). New frame:
                 // start from where the camera is now.
@@ -656,7 +694,7 @@ mod game {
             CameraMode::Look => {
                 // Stick-like: counts per tick to a deflection (full at ~40 counts a frame).
                 let s = 0.025 * mult;
-                let (x, y) = ((dx as f32 * s).clamp(-1.0, 1.0), (-ydir * dy as f32 * s).clamp(-1.0, 1.0));
+                let (x, y) = ((dx as f32 * s).clamp(-1.0, 1.0), (-ydir * dy as f32 * s * m.vertical_sensitivity).clamp(-1.0, 1.0));
                 for (id, v) in [(k.ids.look_lr, x), (k.ids.look_ud, y)] {
                     if let Some(id) = id {
                         if v != 0.0 {
@@ -770,6 +808,19 @@ mod game {
                 // player gets in, after the start-up walk. A rebound mapping no longer holds a
                 // watched source, so the hook passes it straight through from then on.
             }
+        }
+        // Weapon slots: the inventory read again every 2 s on foot.
+        if k.weapons_ok && k.state == "foot" && now.saturating_sub(k.slots.synced_ms) >= 2000 {
+            if let Some(l) = k.slots.sync(host::hooks::game_base(), now) {
+                k.log.line(&l);
+            }
+        }
+        k.dev.write_watch = k.cfg.write_watch;
+        let dumps = crate::menu::dumps();
+        if dumps != k.menu_dumps {
+            let l = alloc::format!("MENU focus trees written: truekeys-menu-tree-{}..{dumps}.txt", k.menu_dumps + 1);
+            k.log.line(&l);
+            k.menu_dumps = dumps;
         }
         // `log_reads`: which actions the game starts / stops reading (twice a second).
         hooks::learn::LOG_READS.store(k.cfg.log_reads as u32, Ordering::Relaxed);
@@ -1320,6 +1371,10 @@ mod game {
             k.wheel_until[i] = now + k.cfg.wheel_ms;
             k.wheel_next = now + k.cfg.wheel_ms + k.cfg.wheel_gap_ms;
             k.wheel_queue -= k.wheel_queue.signum();
+            // In a menu the notch moves the selection: the hover leaves it there until the mouse moves.
+            if k.menu_on {
+                crate::menu::wheel_moved();
+            }
         }
         let table = host::keys::read_game_keyboard();
         let mut held: Vec<u16> = Vec::new();
@@ -1376,7 +1431,7 @@ mod game {
             }
             for (code, notch) in [(config::WHEEL_UP, 1), (config::WHEEL_DOWN, -1)] {
                 if held.contains(&code) && !k.down.get(&code).copied().unwrap_or(false) {
-                    crate::worldmap::zoom(notch);
+                    crate::worldmap::zoom(if k.cfg.map_wheel_invert { -notch } else { notch });
                 }
             }
             let button = held.contains(&0x01);
@@ -1399,6 +1454,34 @@ mod game {
             k.map_dragging = false;
         }
         k.map_open = on_map;
+        // Lockpick minigames (slim jim, hotwire): open while the game reads the LOCKPICK_* stick
+        // actions (hooks.rs minigame_seen). The mouse is then a stick of its own: moved by the
+        // mouse, held where it is left, inside the stick's circle; it drives the right-stick
+        // actions (LOCKPICK_RIGHT_*, LOCKPICK_SINGLE_STICK_*) as their values, natively.
+        const MG: [&str; 6] = [
+            "LOCKPICK_LEFT_LR", "LOCKPICK_LEFT_UD", "LOCKPICK_RIGHT_LR", "LOCKPICK_RIGHT_UD",
+            "LOCKPICK_SINGLE_STICK_LR", "LOCKPICK_SINGLE_STICK_UD",
+        ];
+        let mg_ids: Vec<Option<usize>> = MG.iter().map(|n| k.action_id(n)).collect();
+        for (slot, id) in hooks::MINIGAME_STATES.iter().zip(&mg_ids) {
+            // SAFETY: as for play_state; reads only.
+            let st = id.and_then(|id| unsafe { hooks::action_state(base, id) }).unwrap_or(0);
+            slot.store(st, Ordering::Relaxed);
+        }
+        let seen = hooks::MINIGAME_FRAME.load(Ordering::Relaxed);
+        let minigame = seen != 0 && hooks::learn::frame().wrapping_sub(seen) <= 6;
+        if minigame != k.mg_was {
+            k.mg_was = minigame;
+            k.mg_ptr = (0.0, 0.0);
+            let l = alloc::format!("MINIGAME {} ({state})", if minigame { "open: mouse = right stick, WASD = left stick ([minigame] keys too)" } else { "closed" });
+            k.log.line(&l);
+        }
+        // Menus (not the map): the pointer moves the focus (menu.rs). A left click only goes through
+        // over something the pointer can focus (as the pointer last found it).
+        let menu_here = k.enabled && k.menu_ok && k.cfg.mouse.menu_hover && state == "menu" && !on_map && focus.is_some();
+        if menu_here && k.menu_on && k.cfg.mouse.menu_click_on_item && !crate::menu::click_allowed() {
+            held.retain(|&c| c != 0x01);
+        }
         let aim = k.cfg.aim_key.is_some_and(|a| held.contains(&a));
         let mut chain = k.cfg.chain(state, aim);
         // A key holding the weapon wheel (Tab = pad:LB): the [wheel] section first, no aim layer.
@@ -1408,6 +1491,7 @@ mod game {
         });
         if wheel_key {
             chain = k.cfg.with_wheel(k.cfg.chain(state, false));
+            k.wheel_key_ms = now;
         }
         let aim = aim && !wheel_key;
         // `layer:` sections: from toggles that are on, then from held keys.
@@ -1440,6 +1524,12 @@ mod game {
                 if !layers.iter().any(|l| l == n) {
                     layers.push(String::from(n));
                 }
+            }
+        }
+        // The world map and the lockpick minigames have sections of their own, as layers.
+        for (on, n) in [(on_map, "map"), (minigame, "minigame")] {
+            if on && k.cfg.has_section(n) && !layers.iter().any(|l| l == n) {
+                layers.push(String::from(n));
             }
         }
         for n in &layers {
@@ -1486,7 +1576,13 @@ mod game {
         let mut buttons = 0u32;
         let (mut lt, mut rt) = (0.0f32, 0.0f32);
         let mut stick: Option<(f32, f32)> = None;
+        // `pad:RS_*`: the right stick, from keys (it wins over the mouse's use of it).
+        let rstick: core::cell::Cell<Option<(f32, f32)>> = core::cell::Cell::new(None);
         let pad = |p: Pad, buttons: &mut u32, lt: &mut f32, rt: &mut f32, stick: &mut Option<(f32, f32)>| match p {
+            Pad::RightStick(x, y) => {
+                let (sx, sy) = rstick.get().unwrap_or((0.0, 0.0));
+                rstick.set(Some(((sx + x).clamp(-1.0, 1.0), (sy + y).clamp(-1.0, 1.0))));
+            }
             Pad::Button(i) => *buttons |= 1 << i,
             Pad::LeftTrigger => *lt = 1.0,
             Pad::RightTrigger => *rt = 1.0,
@@ -1504,6 +1600,7 @@ mod game {
         let mut new_presses: Vec<(u16, Vec<Target>)> = Vec::new();
         // Keys the mod presses in the game's input queue this tick.
         let mut virt: Vec<u16> = Vec::new();
+        let mut weapon_ops: Vec<config::WeaponOp> = Vec::new();
         if enabled {
             for &code in &held {
                 let Some(targets) = k.cfg.lookup(&chain, code) else { continue };
@@ -1541,6 +1638,7 @@ mod game {
                         (What::Pad(p), true) if pressed => k.pad_taps.push((*p, on, off)),
                         (What::Key(c), false) => virt.push(*c),
                         (What::Key(c), true) if pressed => k.key_taps.push((*c, on, off)),
+                        (What::Weapon(op), _) if pressed => weapon_ops.push(*op),
                         _ => {}
                     }
                 }
@@ -1560,6 +1658,21 @@ mod game {
                     }
                 }
             }
+        }
+        // The wheel's weapon cycling stays out for half a second after the weapon wheel's key is let
+        // go (while it is held, [wheel] has the wheel).
+        // (Reads of the wheel's own actions can't tell: the game reads some of them with no wheel up.)
+        let wheel_ui = now.saturating_sub(k.wheel_key_ms) < 500;
+        for op in weapon_ops {
+            if wheel_ui && matches!(op, config::WeaponOp::Next | config::WeaponOp::Prev) {
+                if !k.wheel_ui_noted {
+                    k.wheel_ui_noted = true;
+                    k.log.line("WEAPON wheel step skipped: the weapon wheel was open a moment ago");
+                }
+                continue;
+            }
+            k.wheel_ui_noted = false;
+            weapon_press(k, base, op, now);
         }
         if let Some(code) = map_click {
             // The left click on the map, on release (no drag): its [menu] keys as a tap.
@@ -1607,7 +1720,10 @@ mod game {
             }
             // Not while a layer that is on binds the button itself (the radio menu's clicks don't
             // also shoot or aim).
-            let layer_binds = |c: u16| layers.iter().any(|n| k.cfg.binds_in(n, c));
+            // Nor while the weapon wheel is open (and a moment after its key is let go): its clicks
+            // pick items, they don't also shoot or aim behind it.
+            let wheel_open = wheel_key || now.saturating_sub(k.wheel_key_ms) < 300;
+            let layer_binds = |c: u16| layers.iter().any(|n| k.cfg.binds_in(n, c)) || (wheel_open && k.cfg.binds_in("wheel", c));
             for &c in &held {
                 if config::is_mouse_button(c) && k.cfg.keybind.iter().any(|(_, kc)| *kc == c) && !layer_binds(c) {
                     virt.push(c);
@@ -1648,29 +1764,12 @@ mod game {
         // The mouse (only for the game's own window, not in menus that took the pad).
         let wheel_now = wheel_held || k.ids.wheel.is_some_and(|id| values.contains_key(&id));
         let live = enabled && focus.is_some() && state != "menu";
-        // Lockpick minigames (slim jim, hotwire): open while the game reads the LOCKPICK_* stick
-        // actions (hooks.rs minigame_seen). The mouse is then a stick of its own: moved by the
-        // mouse, held where it is left, inside the stick's circle; it drives the right-stick
-        // actions (LOCKPICK_RIGHT_*, LOCKPICK_SINGLE_STICK_*) as their values, natively.
-        const MG: [&str; 6] = [
-            "LOCKPICK_LEFT_LR", "LOCKPICK_LEFT_UD", "LOCKPICK_RIGHT_LR", "LOCKPICK_RIGHT_UD",
-            "LOCKPICK_SINGLE_STICK_LR", "LOCKPICK_SINGLE_STICK_UD",
-        ];
-        let mg_ids: Vec<Option<usize>> = MG.iter().map(|n| k.action_id(n)).collect();
-        for (slot, id) in hooks::MINIGAME_STATES.iter().zip(&mg_ids) {
-            // SAFETY: as for play_state; reads only.
-            let st = id.and_then(|id| unsafe { hooks::action_state(base, id) }).unwrap_or(0);
-            slot.store(st, Ordering::Relaxed);
-        }
-        let seen = hooks::MINIGAME_FRAME.load(Ordering::Relaxed);
-        let minigame = seen != 0 && frame.wrapping_sub(seen) <= 6;
-        if minigame != k.mg_was {
-            k.mg_was = minigame;
-            k.mg_ptr = (0.0, 0.0);
-            let l = alloc::format!("MINIGAME {} ({state})", if minigame { "open: mouse = right stick, WASD = left stick" } else { "closed" });
-            k.log.line(&l);
-        }
         let native = k.cfg.mouse.camera == CameraMode::Native && crate::LOOK_HOOKED.load(Ordering::Relaxed);
+        camera::NATIVE_Y_FACTOR.store(k.cfg.mouse.vertical_sensitivity.to_bits(), Ordering::Relaxed);
+        camera::NO_COAST.store(k.enabled && k.cfg.mouse.no_coast, Ordering::Relaxed);
+        camera::BYPASS_ON.store(native && k.enabled, Ordering::Relaxed);
+        crate::worldmap::DRAG_INVERT.store(k.cfg.map_drag_invert, Ordering::Relaxed);
+        let mut rec_mouse = (0, 0);
         if minigame && live {
             camera::NATIVE_ON.store(false, Ordering::Release);
             let (dx, dy) = camera::take();
@@ -1712,22 +1811,47 @@ mod game {
         } else {
             camera::NATIVE_ON.store(false, Ordering::Release);
             let (mdx, mdy) = camera::take();
+            rec_mouse = (mdx, mdy);
+            if menu_here {
+                // The Windows cursor where the host shows it; else the plug-in's own pointer, moved
+                // by the mouse (counts as pixels of a 1920 x 1080 window).
+                match focus.and_then(host::os::cursor_in_client) {
+                    Some((x, y, true)) => k.menu_ptr = (x, y),
+                    _ => {
+                        let s = k.cfg.mouse.menu_pointer_speed;
+                        k.menu_ptr = ((k.menu_ptr.0 + mdx as f32 * s / 1920.0).clamp(0.0, 1.0), (k.menu_ptr.1 + mdy as f32 * s / 1080.0).clamp(0.0, 1.0));
+                    }
+                }
+                crate::menu::set_pointer(true, k.menu_ptr.0, k.menu_ptr.1);
+                CURSOR_WANT.store(k.cfg.mouse.menu_cursor, Ordering::Relaxed);
+                if !k.menu_on {
+                    k.menu_on = true;
+                    k.log.line("MENU hover on: the item under the mouse gets the focus");
+                }
+            }
             if on_map && (mdx, mdy) != (0, 0) {
                 // The map's cursor follows the mouse (counts as pixels of a 1920 x 1080 screen); past a
                 // few counts with the left button held it drags the map point under it along.
                 if k.map_button {
                     k.map_moved = k.map_moved.saturating_add(mdx.abs() + mdy.abs());
-                    if k.map_moved > 6 && !k.map_dragging {
+                    if k.map_moved > k.cfg.map_click_slop && !k.map_dragging {
                         k.map_dragging = true;
                         k.log.line("MAP drag: the map point under the cursor goes with it");
                     }
                 }
-                let s = k.cfg.map_cursor_speed;
-                let (dx, dy) = (mdx as f32 * s / 1920.0, mdy as f32 * s / 1080.0);
-                if k.map_dragging {
-                    crate::worldmap::drag_cursor(dx, dy);
-                } else {
-                    crate::worldmap::move_cursor(dx, dy);
+                // Where the host shows the Windows cursor on the map (it lets the mouse go there), the
+                // map's cursor sits under it; else it moves by the counts.
+                match focus.and_then(host::os::cursor_in_client) {
+                    Some((x, y, true)) if !host::os::cursor_pinned() => crate::worldmap::cursor_to(x, y, k.map_dragging),
+                    _ => {
+                        let s = k.cfg.map_cursor_speed;
+                        let (dx, dy) = (mdx as f32 * s / 1920.0, mdy as f32 * s / 1080.0);
+                        if k.map_dragging {
+                            crate::worldmap::drag_cursor(dx, dy);
+                        } else {
+                            crate::worldmap::move_cursor(dx, dy);
+                        }
+                    }
                 }
             }
             if live {
@@ -1744,6 +1868,25 @@ mod game {
                 k.cam_pending = None;
                 hooks::set_right_stick(None);
             }
+        }
+        if !menu_here {
+            CURSOR_WANT.store(false, Ordering::Relaxed);
+        }
+        match rstick.get() {
+            Some(rs) if enabled => {
+                hooks::set_right_stick(Some(rs));
+                k.rstick_keys = true;
+            }
+            _ if k.rstick_keys => {
+                hooks::set_right_stick(None);
+                k.rstick_keys = false;
+            }
+            _ => {}
+        }
+        if !menu_here && k.menu_on {
+            k.menu_on = false;
+            k.menu_ptr = (0.5, 0.5);
+            crate::menu::set_pointer(false, 0.5, 0.5);
         }
         // Mouse input diagnostics: the window hook, and what reaches it (every 3 s while it changes).
         let note = HOOK_NOTE.swap(0, Ordering::AcqRel);
@@ -2194,6 +2337,9 @@ mod game {
                         What::Key(c) => alloc::format!("key:{}", config::key_name(*c)),
                         What::Layer(n) => alloc::format!("layer:{n}"),
                         What::Level(d) => alloc::format!("level:{d:+}"),
+                        What::Weapon(config::WeaponOp::Slot(n)) => alloc::format!("weapon:{n}"),
+                        What::Weapon(config::WeaponOp::Next) => String::from("weapon:next"),
+                        What::Weapon(config::WeaponOp::Prev) => String::from("weapon:prev"),
                     };
                     if t.tap { alloc::format!("tap:{w}") } else if t.toggle { alloc::format!("toggle:{w}") } else { w }
                 })
@@ -2214,7 +2360,7 @@ mod game {
                     }
                     What::Action(n, None, _) => names_unbound.push(alloc::format!("{n}?")),
                     What::Pad(_) | What::Key(_) => pads += 1,
-                    What::Layer(_) | What::Level(_) => {}
+                    What::Layer(_) | What::Level(_) | What::Weapon(_) => {}
                 }
             }
             k.presses.insert(code, Press { at: now, state, actions, unbound: names_unbound, pads });
@@ -2250,9 +2396,94 @@ mod game {
             }
             k.log.line(&l);
         }
+        // F7 / F8 (devtools.rs).
+        {
+            let f7 = focus.is_some() && table.0[0x76] & KEY_DOWN != 0;
+            let f8 = focus.is_some() && table.0[0x77] & KEY_DOWN != 0;
+            let hashes = &k.hashes;
+            let name_of = |h: u32| hashes.iter().position(|&x| x == h).map_or_else(|| alloc::format!("{h:#010x}"), table_name);
+            let names = &k.names;
+            let name = |id: usize| names.get(&id).cloned().unwrap_or_else(|| table_name(id));
+            k.dev.frame(base, &crate::devtools::Frame { state, layer: &layer, held: &held, values: &k.last, mouse: rec_mouse, name: &name }, &name_of);
+            if k.dev.wants(f7, f8) {
+                let keys: Vec<String> = held.iter().map(|&c| config::key_name(c)).collect();
+                let header = alloc::format!(
+                    "truekeys {}: state {state}{layer}, keys {}, enabled {}, menu pointer {:.3},{:.3}",
+                    env!("CARGO_PKG_VERSION"),
+                    keys.join("+"),
+                    k.enabled,
+                    k.menu_ptr.0,
+                    k.menu_ptr.1
+                );
+                let slots = &k.slots;
+                let mut extra = |out: &mut Vec<String>| crate::weapons::dump(base, slots, out);
+                for l in k.dev.keys(base, f7, f8, &header, hashes, &name_of, &mut extra) {
+                    k.log.line(&l);
+                }
+            }
+        }
         k.down.clear();
         for code in held {
             k.down.insert(code, true);
+        }
+    }
+
+    /// A `weapon:` target pressed: equips that slot's item / the next or previous weapon through the
+    /// game's equip function (weapons.rs). The wheel ones zoom instead while a scope or binoculars
+    /// are up, and fall back to the game's own weapon cycling when the slots can't be used.
+    fn weapon_press(k: &mut Controls, base: usize, op: config::WeaponOp, now: u64) {
+        use config::WeaponOp;
+        let tap = |k: &mut Controls, name: &str| {
+            if let Some(id) = k.action_id(name) {
+                k.taps.push((id, 1.0, now, now + k.cfg.tap_ms));
+            }
+        };
+        let fallback = |k: &mut Controls| match op {
+            WeaponOp::Next => tap(k, "SELECT_NEXT_WEAPON"),
+            WeaponOp::Prev => tap(k, "SELECT_PREV_WEAPON"),
+            WeaponOp::Slot(_) => {}
+        };
+        if matches!(op, WeaponOp::Next | WeaponOp::Prev) {
+            // The look block's zoom (+0x20: ~1 on foot, lower through a scope or binoculars).
+            let block = camera::LAST_BLOCK.load(Ordering::Relaxed);
+            let z = if crate::peek::ptr(block) { crate::peek::rf32(block + 0x20) } else { 1.0 };
+            if z.is_finite() && z > 0.02 && z < 0.95 {
+                tap(k, if op == WeaponOp::Next { "SNIPER_ZOOM_OUT_SECONDARY" } else { "SNIPER_ZOOM_IN_SECONDARY" });
+                return;
+            }
+        }
+        if !k.weapons_ok || base == 0 {
+            fallback(k);
+            return;
+        }
+        if k.slots.buckets.iter().all(Vec::is_empty) {
+            if let Some(l) = k.slots.sync(base, now) {
+                k.log.line(&l);
+            }
+        }
+        k.slots.follow();
+        let pick = match op {
+            WeaponOp::Slot(n) => k.slots.pick(n),
+            WeaponOp::Next => k.slots.step(1),
+            WeaponOp::Prev => k.slots.step(-1),
+        };
+        match pick {
+            Some(item) => {
+                let r = crate::weapons::equip(base, item);
+                let l = match item {
+                    Some(i) => alloc::format!("WEAPON key {} -> {:08x} (equip returned {r:?})", k.slots.active, i.weapon),
+                    None => alloc::format!("WEAPON unarmed (equip returned {r:?})"),
+                };
+                k.log.line(&l);
+            }
+            None => {
+                let l = match op {
+                    WeaponOp::Slot(n) => alloc::format!("WEAPON key {n}: nothing in that slot"),
+                    _ => String::from("WEAPON no weapons found in the inventory: the game's own cycling instead"),
+                };
+                k.log.line(&l);
+                fallback(k);
+            }
         }
     }
 
@@ -2296,8 +2527,12 @@ mod game {
                 }
             }
             let installed_map = match hooks::install_map(base, host::hooks::game_size()) {
-                Ok(()) => {
+                Ok(taken) => {
                     log.line("MAP W A S D and a left-button drag pan the world map, the wheel zooms it (the map's own camera)");
+                    if taken > 0 {
+                        let l = alloc::format!("MAP took {taken} map call(s) over from another mod (the host's own map mouse): truekeys drives the map");
+                        log.line(&l);
+                    }
                     true
                 }
                 Err(e) => {
@@ -2306,10 +2541,60 @@ mod game {
                     false
                 }
             };
+            let weapons_ok = if !crate::weapons::functions_match(base, host::hooks::game_size()) {
+                log.line("WEAPONS the equip function is not the supported build's: weapon: targets off");
+                false
+            } else {
+                // SAFETY: each site is checked byte for byte against its stock `call rel32` first.
+                match unsafe { host::hooks::redirect_with_tail_jumps(base, host::hooks::game_size(), &crate::weapons::sites(), &[]) } {
+                    Ok(_) => {
+                        crate::weapons::set_base(base);
+                        log.line("WEAPONS weapon:1-9 / weapon:next / weapon:prev equip through the game's own equip function");
+                        true
+                    }
+                    Err(e) => {
+                        let l = alloc::format!("WEAPONS equip calls not hooked ({e}): weapon: targets off");
+                        log.line(&l);
+                        false
+                    }
+                }
+            };
+            let menu_ok = if !crate::menu::functions_match(base, host::hooks::game_size()) {
+                log.line("MENU the UI functions are not the supported build's: menu hover off");
+                false
+            } else {
+                // SAFETY: both sites are checked byte for byte against their stock `call rel32` first.
+                match unsafe { host::hooks::redirect_with_tail_jumps(base, host::hooks::game_size(), &crate::menu::sites(), &[]) } {
+                    Ok(_) if crate::menu::install_handler(base) => {
+                        log.line("MENU hover: the menu item under the mouse gets the focus ([mouse] menu_hover)");
+                        true
+                    }
+                    Ok(_) => {
+                        log.line("MENU the UI message handler slot could not be written: menu hover off");
+                        false
+                    }
+                    Err(e) => {
+                        let l = alloc::format!("MENU frame job not hooked ({e}): menu hover off");
+                        log.line(&l);
+                        false
+                    }
+                }
+            };
             match hooks::install_look(base, host::hooks::game_size()) {
                 Ok(()) => {
                     crate::LOOK_HOOKED.store(true, core::sync::atomic::Ordering::Release);
                     log.line("MOUSE native look: the mouse goes into the cameras' own look input (camera = native)");
+                    // A host's own mouse camera hooked on the look function's entry would add its turn
+                    // to ours (then [mouse] sensitivity sets only part of it): the plug-in calls the
+                    // stock function past that hook while it is on.
+                    match camera::make_bypass(base) {
+                        Ok(true) => log.line("MOUSE another mouse camera hooks the look function (the host's): bypassed while truekeys is on (Shift+F10 off gives it back)"),
+                        Ok(false) => {}
+                        Err(e) => {
+                            let l = alloc::format!("MOUSE WARNING: no bypass of other look hooks ({e}); a host's own mouse camera would add its turn to ours");
+                            log.line(&l);
+                        }
+                    }
                 }
                 Err(e) => {
                     let l = alloc::format!("MOUSE native look not hooked ({e}): camera = native falls back to direct");
@@ -2394,6 +2679,16 @@ mod game {
                 diag_last: (0, 0, 0, 0),
                 diag_warned: false,
                 started_at: sys::now_ms(),
+                weapons_ok,
+                slots: crate::weapons::Slots::new(),
+                menu_ok,
+                menu_ptr: (0.5, 0.5),
+                menu_on: false,
+                menu_dumps: 0,
+                wheel_key_ms: 0,
+                wheel_ui_noted: false,
+                rstick_keys: false,
+                dev: crate::devtools::Dev::new(),
             };
             let raw = camera::resolve_raw_input();
             let checked = camera::check(base);

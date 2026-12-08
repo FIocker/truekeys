@@ -108,6 +108,15 @@ these copies on Uninstall.
 - **Shift+F10** turns the plug-in off and on.
 - **Logs** next to the game: `truekeys.log` (start-up, icon library, prompt keycaps) and
   `truekeys-run<N>.log` (bindings read, states, key presses).
+- **Weapon slots:** 1-6 pick a weapon class (1 unarmed, 2 melee, 3 sidearms, 4 binoculars /
+  flashlight / fishing rod, 5 long guns, 6 other firearms / throwables); pressing it again goes to
+  that class's next item. The wheel goes through the weapons, gadgets left out.
+- **Menus with the mouse:** the item under the mouse gets the focus, a click picks it (only over
+  an item), the wheel moves up and down. On the map a click sets a waypoint, a drag moves the map,
+  the middle button adds a marker and the side buttons switch tabs.
+- **F7 / F8** (for finding things out): F7 writes `truekeys-dump-<n>.txt` (the game's controls by
+  input context, the camera, the inventory) and the menus' focus trees; F8 starts and stops an input
+  recording, `truekeys-timeline-<n>.txt`. Notes behind these: [docs/research](docs/research/native-input-notes.md).
 
 ### Default controls
 

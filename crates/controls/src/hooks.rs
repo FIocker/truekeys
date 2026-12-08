@@ -513,6 +513,7 @@ unsafe extern "system" fn write_right_trigger(device: *mut u8, axis: u32, raw: f
 
 unsafe extern "system" fn write_left_stick(device: *mut u8, x: f32, y: f32) {
     let base = BASE.load(Ordering::Relaxed);
+    // `pad:` stick values go in as they are: + down (pad:LS_UP leans a bike forward; tried in game).
     let (x, y) = if STICK.load(Ordering::Relaxed) != 0 {
         (f(&LX), f(&LY))
     } else if host_pad_dropped() {
@@ -677,13 +678,15 @@ pub unsafe fn action_state_in(base: usize, pad_rva: usize, id: usize) -> Option<
 // --- Mapper per-source lookups (srclookup.rs: the wheel's LB-only mappings) ---------------------------------
 
 /// The world map's camera fetch (worldmap.rs), if the map's functions are the supported build's.
-pub fn install_map(base: usize, size: usize) -> Result<(), String> {
+/// A host's own map mouse on the same two calls (larp's) is taken over: both would move the map's
+/// cursor. Returns how many calls were taken from another mod.
+pub fn install_map(base: usize, size: usize) -> Result<usize, String> {
     if !crate::worldmap::functions_match(base, size) {
         return Err(String::from("the map's functions are not the supported build's"));
     }
     crate::worldmap::set_base(base);
-    // SAFETY: the site is checked byte for byte against its stock `call rel32` first.
-    unsafe { status(redirect_with_tail_jumps(base, size, &crate::worldmap::sites(), &[])) }
+    // SAFETY: each site must be a `call rel32`; our replacements call the stock functions.
+    unsafe { host::hooks::redirect_or_take(base, size, &crate::worldmap::sites()) }
 }
 
 pub fn install_lookup(base: usize, size: usize) -> Result<(), String> {

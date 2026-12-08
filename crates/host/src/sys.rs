@@ -394,6 +394,8 @@ pub struct Region {
     pub size: usize,
     pub committed: bool,
     pub protect: u32,
+    /// MEM_PRIVATE 0x20000, MEM_MAPPED 0x40000, MEM_IMAGE 0x1000000.
+    pub kind: u32,
 }
 
 impl Region {
@@ -421,7 +423,7 @@ pub fn query(addr: usize) -> Option<Region> {
     }
     let u64_at = |o: usize| u64::from_le_bytes(m[o..o + 8].try_into().unwrap()) as usize;
     let u32_at = |o: usize| u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
-    Some(Region { base: u64_at(0), size: u64_at(24), committed: u32_at(32) == 0x1000, protect: u32_at(36) })
+    Some(Region { base: u64_at(0), size: u64_at(24), committed: u32_at(32) == 0x1000, protect: u32_at(36), kind: u32_at(40) })
 }
 
 /// Commits a read-write block exactly at `addr`.

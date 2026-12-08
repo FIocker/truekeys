@@ -23,7 +23,7 @@
 //!
 //! Targets: `ACTION` (the game's `INPUT_` name without the prefix; value 1), `ACTION*v` (value v,
 //! e.g. `MOVE_UD*-1`), `@GROUP`, `pad:BUTTON` (the old way: presses a pad input; `A B X Y LB RB
-//! LS RS UP DOWN LEFT RIGHT MENU VIEW LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT`), any of them after
+//! LS RS UP DOWN LEFT RIGHT MENU VIEW LT RT LS_UP LS_DOWN LS_LEFT LS_RIGHT RS_UP RS_DOWN RS_LEFT RS_RIGHT`), any of them after
 //! `tap:` or `tap(from-to):`. Values of one action from several keys add up (W and S cancel out).
 //!
 //! Lookup for a key: the [aim] section first while the aim key is held on foot, then the state's section
@@ -46,6 +46,8 @@ pub enum Pad {
     RightTrigger,
     /// Left stick direction, game axes (up = y -1).
     LeftStick(f32, f32),
+    /// Right stick direction (up = y -1, as the weapon wheel's pointer).
+    RightStick(f32, f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +62,16 @@ pub enum What {
     /// `level:+0.05` / `level:-0.05`: changes the throttle level by that much on each press (see
     /// [`LEVEL`]).
     Level(f32),
+    /// `weapon:1`..`weapon:9` (a weapon slot: equips that slot's next item), `weapon:next` /
+    /// `weapon:prev` (the next / previous weapon), on each press (weapons.rs).
+    Weapon(WeaponOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponOp {
+    Slot(u8),
+    Next,
+    Prev,
 }
 
 /// An action value of `*level` (e.g. `VEH_ACCELERATE*level`): the action gets the throttle level
@@ -119,6 +131,19 @@ pub struct Mouse {
     pub zoom_scale: bool,
     /// How far the mouse moves the weapon-wheel pointer.
     pub wheel_sensitivity: f32,
+    /// Vertical turning relative to horizontal (1 = the same).
+    pub vertical_sensitivity: f32,
+    /// Zero the look's stick ramp after each look update (camera.rs NO_COAST).
+    pub no_coast: bool,
+    /// Menus: the item under the pointer gets the focus (menu.rs).
+    pub menu_hover: bool,
+    /// Menus: a left click only goes through over an item the pointer can focus.
+    pub menu_click_on_item: bool,
+    /// Menus: the Windows cursor shown and let move (hosts hide it and pin it for the mouse look).
+    pub menu_cursor: bool,
+    /// The plug-in's own menu pointer (when the host hides the cursor): share of the window per
+    /// mouse count, x 1920.
+    pub menu_pointer_speed: f32,
 }
 
 impl Default for Mouse {
@@ -131,6 +156,12 @@ impl Default for Mouse {
             invert_y: false,
             zoom_scale: true,
             wheel_sensitivity: 1.0,
+            vertical_sensitivity: 1.0,
+            no_coast: false,
+            menu_hover: true,
+            menu_click_on_item: true,
+            menu_cursor: true,
+            menu_pointer_speed: 1.0,
         }
     }
 }
@@ -155,6 +186,13 @@ pub struct Config {
     pub map_pan_speed: f32,
     /// The world map's cursor: screen pixels per mouse count (at 1920 x 1080).
     pub map_cursor_speed: f32,
+    /// The world map: mouse counts the left button may move and still be a click (a waypoint), not a drag.
+    pub map_click_slop: i32,
+    /// F8 recordings also watch the equipped weapon with hardware watchpoints (devtools.rs).
+    pub write_watch: bool,
+    /// The world map: a drag moves the map the other way / the wheel zooms the other way.
+    pub map_drag_invert: bool,
+    pub map_wheel_invert: bool,
     /// Actions the mod also writes into the game's own rows (write-side test).
     pub write_actions: Vec<String>,
     /// Action whose whole object is dumped 80 ms into every key press (SNAP lines).
@@ -183,7 +221,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, throttle_reset_ms: 2000, map_pan_speed: 600.0, map_cursor_speed: 1.0, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
+        Config { sections: Vec::new(), aim_key: None, tap_ms: 120, wheel_ms: 120, wheel_gap_ms: 130, host_pad_ignored: true, log_reads: false, throttle_reset_ms: 2000, map_pan_speed: 600.0, map_cursor_speed: 1.0, map_click_slop: 30, write_watch: false, map_drag_invert: false, map_wheel_invert: false, write_actions: Vec::new(), snap_action: None, caller_action: None, watch_action: None, scan_action: None, rebind: Vec::new(), memscan_action: None, rebind_copy: Vec::new(), native_actions: Vec::new(), keybind: Vec::new(), kinds: Vec::new(), mouse: Mouse::default() }
     }
 }
 
@@ -213,6 +251,10 @@ const PAD: &[(&str, Pad)] = &[
     ("LS_DOWN", Pad::LeftStick(0.0, 1.0)),
     ("LS_LEFT", Pad::LeftStick(-1.0, 0.0)),
     ("LS_RIGHT", Pad::LeftStick(1.0, 0.0)),
+    ("RS_UP", Pad::RightStick(0.0, -1.0)),
+    ("RS_DOWN", Pad::RightStick(0.0, 1.0)),
+    ("RS_LEFT", Pad::RightStick(-1.0, 0.0)),
+    ("RS_RIGHT", Pad::RightStick(1.0, 0.0)),
 ];
 
 /// Key names (case does not matter) besides single letters/digits and F1-F24.
@@ -319,6 +361,18 @@ fn parse_target(word: &str, groups: &[(String, Vec<Target>)], out: &mut Vec<Targ
         let d = step.trim_start_matches('+').parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0 && d.abs() <= 1.0);
         let d = d.ok_or_else(|| alloc::format!("bad level step in {word} (level:+0.05 or level:-0.05)"))?;
         out.push(Target { what: What::Level(d), tap: false, window: (0, 0), toggle: false });
+        return Ok(());
+    }
+    if let Some(w) = word.strip_prefix("weapon:") {
+        let op = match w.to_ascii_lowercase().as_str() {
+            "next" => WeaponOp::Next,
+            "prev" => WeaponOp::Prev,
+            n => match n.parse::<u8>() {
+                Ok(k @ 1..=9) => WeaponOp::Slot(k),
+                _ => return Err(alloc::format!("bad weapon target {word} (weapon:1 to weapon:9, weapon:next, weapon:prev)")),
+            },
+        };
+        out.push(Target { what: What::Weapon(op), tap: false, window: (0, 0), toggle: false });
         return Ok(());
     }
     if let Some(name) = word.strip_prefix("layer:") {
@@ -532,6 +586,22 @@ impl Config {
                     _ => self.map_cursor_speed = v,
                 }
             }
+            "map_click_slop" => self.map_click_slop = value.parse::<i32>().ok().filter(|v| (0..=200).contains(v)).ok_or_else(|| alloc::format!("{key}: expected 0-200"))?,
+            "write_watch" => {
+                self.write_watch = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(alloc::format!("write_watch: expected on or off")),
+                }
+            }
+            "map_drag_invert" | "map_wheel_invert" => {
+                let on = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => return Err(alloc::format!("{key}: expected on or off")),
+                };
+                if key == "map_drag_invert" { self.map_drag_invert = on } else { self.map_wheel_invert = on }
+            }
             "log_reads" => {
                 self.log_reads = match value.to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => true,
@@ -632,6 +702,12 @@ impl Config {
             "vehicle_sensitivity" => m.vehicle_sensitivity = num(0.05, 10.0)?,
             "wheel_sensitivity" => m.wheel_sensitivity = num(0.05, 10.0)?,
             "invert_y" => m.invert_y = flag()?,
+            "vertical_sensitivity" => m.vertical_sensitivity = num(0.05, 10.0)?,
+            "no_coast" => m.no_coast = flag()?,
+            "menu_hover" => m.menu_hover = flag()?,
+            "menu_click_on_item" => m.menu_click_on_item = flag()?,
+            "menu_cursor" => m.menu_cursor = flag()?,
+            "menu_pointer_speed" => m.menu_pointer_speed = num(0.05, 10.0)?,
             "zoom_scale" => m.zoom_scale = flag()?,
             _ => return Err(alloc::format!("unknown mouse setting {key}")),
         }
@@ -681,6 +757,11 @@ impl Config {
         chain
     }
 
+    /// Whether the file has a section `name`.
+    pub fn has_section(&self, name: &str) -> bool {
+        self.index(name).is_some()
+    }
+
     /// Whether the section `name` binds `key` itself.
     pub fn binds_in(&self, name: &str, key: u16) -> bool {
         self.index(name).is_some_and(|i| self.sections[i].binds.iter().any(|(c, _)| *c == key))
@@ -710,7 +791,7 @@ impl Config {
             !t.tap
                 && match &t.what {
                     What::Pad(p) => *p == Pad::Button(0x2),
-                    What::Key(_) | What::Layer(_) | What::Level(_) => false,
+                    What::Key(_) | What::Layer(_) | What::Level(_) | What::Weapon(_) => false,
                     What::Action(n, _, _) => n == "OPEN_WHEEL_MENU",
                 }
         })
@@ -910,6 +991,25 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
         assert!(c.lookup(&c.chain("foot", false), 0x57).is_some());
         assert_eq!(Config::parse("[mouse]\ncamera = off\n").0.mouse.camera, CameraMode::Off);
         assert_eq!(Config::parse("[mouse]\ncamera = native\n").0.mouse.camera, CameraMode::Native);
+    }
+
+    #[test]
+    fn weapon_targets_parse() {
+        let (c, notes) = Config::parse("[foot]\n1 = weapon:1\nWheelDown = weapon:next\nWheelUp = weapon:prev\n2 = weapon:0 weapon:x\n");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let foot = c.chain("foot", false);
+        assert_eq!(c.lookup(&foot, key_code("1").unwrap()).unwrap()[0].what, What::Weapon(WeaponOp::Slot(1)));
+        assert_eq!(c.lookup(&foot, WHEEL_DOWN).unwrap()[0].what, What::Weapon(WeaponOp::Next));
+        assert_eq!(c.lookup(&foot, WHEEL_UP).unwrap()[0].what, What::Weapon(WeaponOp::Prev));
+    }
+
+    #[test]
+    fn new_mouse_settings_parse() {
+        let (c, notes) = Config::parse("[mouse]\nvertical_sensitivity = 0.8\nno_coast = on\nmenu_hover = off\nmenu_click_on_item = false\nmenu_pointer_speed = 2\n");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(c.mouse.vertical_sensitivity, 0.8);
+        assert!(c.mouse.no_coast && !c.mouse.menu_hover && !c.mouse.menu_click_on_item);
+        assert_eq!(c.mouse.menu_pointer_speed, 2.0);
     }
 
     #[test]
