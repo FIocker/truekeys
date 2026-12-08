@@ -983,6 +983,23 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
     }
 
     #[test]
+    fn dpad_holds_have_both_halves() {
+        // N (PHONE) also presses Up (the D-pad up's hold: Waypoint app); Down (the D-pad down's
+        // hold: nearby locations) also presses Z (SELECT_RADAR_MODE), on foot and in a car.
+        let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        for state in ["foot", "car"] {
+            let chain = c.chain(state, false);
+            let n = c.lookup(&chain, key_code("N").unwrap()).expect("N");
+            assert!(n.iter().any(|t| matches!(t.what, What::Key(0x26))), "{state}: N -> key:Up");
+            let down = c.lookup(&chain, key_code("Down").unwrap()).expect("Down");
+            assert!(down.iter().any(|t| matches!(t.what, What::Key(k) if Some(k) == key_code("Z"))), "{state}: Down -> key:Z");
+        }
+        // Flying keeps the arrows as pitch / roll.
+        let heli = c.chain("heli", false);
+        assert!(!c.lookup(&heli, key_code("Down").unwrap()).unwrap().iter().any(|t| matches!(t.what, What::Key(_))));
+    }
+
+    #[test]
     fn mouse_settings_parse() {
         let text = "# top\n[mouse]\n# how fast\nsensitivity = 1.0\ncamera = look\n\n[foot]\nW = JUMP\n";
         let (c, notes) = Config::parse(text);
