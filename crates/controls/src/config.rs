@@ -984,15 +984,20 @@ WheelUp = SNIPER_ZOOM_IN_SECONDARY
 
     #[test]
     fn dpad_holds_have_both_halves() {
-        // N (PHONE) also presses Up (the D-pad up's hold: Waypoint app); Down (the D-pad down's
-        // hold: nearby locations) also presses Z (SELECT_RADAR_MODE), on foot and in a car.
+        // The phone and the radar: tap and hold on one key each, natively (the holds' hidden
+        // mappings follow these actions' keys in the plug-in); neither key presses an arrow, and
+        // the arrows don't press them.
         let (c, _) = Config::parse(include_str!("../../../config/truekeys.ini"));
+        let (n, z) = (key_code("N").unwrap(), key_code("Z").unwrap());
+        let on = |a: &str, k: u16| c.keybind.iter().any(|(n, kk)| n == a && *kk == k);
+        assert!(on("PHONE", n), "PHONE on N");
+        assert!(["SELECT_RADAR_MODE", "MAINTAIN_RADAR_MODE", "REVEAL_HUD"].iter().all(|a| on(a, z)), "radar on Z");
         for state in ["foot", "car"] {
             let chain = c.chain(state, false);
-            let n = c.lookup(&chain, key_code("N").unwrap()).expect("N");
-            assert!(n.iter().any(|t| matches!(t.what, What::Key(0x26))), "{state}: N -> key:Up");
-            let down = c.lookup(&chain, key_code("Down").unwrap()).expect("Down");
-            assert!(down.iter().any(|t| matches!(t.what, What::Key(k) if Some(k) == key_code("Z"))), "{state}: Down -> key:Z");
+            for k in ["N", "Z", "Up", "Down"] {
+                let presses = c.lookup(&chain, key_code(k).unwrap()).is_some_and(|t| t.iter().any(|t| matches!(t.what, What::Key(_))));
+                assert!(!presses, "{state}: {k} presses no other key");
+            }
         }
         // Flying keeps the arrows as pitch / roll.
         let heli = c.chain("heli", false);
